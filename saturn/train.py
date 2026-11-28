@@ -119,7 +119,7 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
     gates = {}
     gate_activity = {}
     for _ in range(args.eval_batches):
-        batch = make_batch(corpus, length, args.batch_size, rng, device,
+        batch = make_batch(corpus, length, args.eval_batch_size, rng, device,
                            args.eval_episode, args.hide_query_answers, args.recall_key_noise, noise_rng)
         logits = model(batch.tokens)
         token_loss.append(F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten()).item())
@@ -284,6 +284,7 @@ def main() -> None:
     parser.add_argument("--length", type=int, default=128)
     parser.add_argument("--eval-lengths", type=int, nargs="+", default=[128, 512])
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--eval-batch-size", type=int, help="Validation batch size, defaults to training batch size")
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
@@ -310,11 +311,13 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--lr", type=float, default=0.003)
     args = parser.parse_args()
+    if args.eval_batch_size is None:
+        args.eval_batch_size = args.batch_size
 
     if not 0 <= args.warmup < args.steps:
         parser.error("warmup must be nonnegative and below steps")
-    if min(args.batch_size, args.eval_batches, args.threads) < 1:
-        parser.error("batch-size, eval-batches and threads must be positive")
+    if min(args.batch_size, args.eval_batch_size, args.eval_batches, args.threads) < 1:
+        parser.error("batch sizes, eval-batches and threads must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("lr must be positive and finite")
     if not 0 <= args.query_loss_weight <= 1:

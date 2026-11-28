@@ -224,8 +224,25 @@ The scan batches the key/key and query/key products for all local blocks, then c
 
 In a 20-iteration CPU profile, batched matrix multiplication calls fell from **5,920 to 2,560**, with another **640** fused matrix multiply-add calls. Self CPU time in the profile went from **516 ms to 401 ms**. On WikiText-2 at training context 256, batch eight, two layers, and 300 updates per seed, medians across three seeds rose from **93,292 to 110,913 bytes/s**. Validation bits per byte at lengths 256 and 1,024 matched within about one millionth.
 
+## Longer training contexts at the same byte budget
+
+The context sweep uses 300 updates of 2,048 bytes per model and seed. It compares batches of eight at length 256 with batches of two at length 1,024. All validation cases sample 64 windows per length per seed using `--eval-batch-size 8 --eval-batches 8`. The sampled training windows differ between runs.
+
+```sh
+python -m saturn.train --text train.txt --eval-text validation.txt --architectures memory_attention delta --write-gate sparse --length 1024 --batch-size 2 --eval-batch-size 8 --eval-lengths 256 1024 2048 --eval-batches 8 --steps 300
+```
+
+| Train length | Model | Validation 256 | Validation 1,024 | Validation 2,048 | Training bytes/s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 256 | Shared-feature attention | 2.7516 | 2.7255 | 2.6926 | 126,114 |
+| 256 | Sparse delta | 2.7947 | 2.8189 | 2.7936 | 112,348 |
+| 1,024 | Shared-feature attention | 2.8331 | 2.6879 | 2.5882 | 70,702 |
+| 1,024 | Sparse delta | 2.8602 | 2.8714 | 2.8486 | 73,995 |
+
+All validation values are median bits per byte over three seeds. At 1,024-token training length, delta throughput overtook attention and delta validation loss increased. A longer training window under this small budget widened the quality gap on longer validation windows.
+
 ## Next experiment
 
-Compare training at longer contexts and larger working sets. Measure where the quality gap to full attention appears, using matched compute, held-out text, and distance-specific recall. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Sweep key/value shapes and active key loads at fixed state size in the token decoder, then evaluate promising shapes on held-out text. Measure where the quality gap to full attention appears using distance-specific recall and matched training budgets. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
