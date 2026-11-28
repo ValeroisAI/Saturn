@@ -2,4 +2,6 @@
 
 from .memory import ReflexMemory
 
-__all__ = ["ReflexMemory"]
+MAX_CONTEXT = 1_000_000
+
+__all__ = ["MAX_CONTEXT", "ReflexMemory"]

@@ -47,8 +47,45 @@ At this length, packed state was **24 KiB** for Saturn and **1,024.25 KiB** for 
 
 With 1,024 slots, one bank recovered 116/144 recent expanding keys and four banks recovered 144/144. One bank also retained 4/144 old keys versus 0/144 with four banks. This is consistent with oldest-candidate eviction favoring recent writes when more candidates are available. The bank count trades extra hashes and probes for more placement choices.
 
+## One-million-token context
+
+Saturn caps a stream at **1,000,000 tokens**. The symbolic table and the trainable model have separate benchmarks.
+
+```sh
+python -m saturn.stream_benchmark --lengths 256000 1000000
+python -m saturn.model_benchmark --lengths 4096 256000 1000000
+```
+
+The symbolic benchmark generates one explicit write per event and retains only a bounded set of evaluation probes. At a million writes, the four-bank, 1,024-slot table consumed **24 KiB** of packed state. Over three seeds, all 192 sampled hot bindings survived with 64 reused keys. When 87.5% of writes used distinct keys, 168/192 hot probes and 0/192 oldest probes survived, with zero false hits. Measured throughput includes generating the stream and recording probe candidates, about **785–802K writes/s** with reuse and **335–341K writes/s** under pressure.
+
+The trainable model combines a causal depthwise convolution for nearby tokens with an input-dependent diagonal recurrent state. Each channel learns its own retention and read gate. The scan vectorizes short prefixes and combines chunk transitions with linear work. The model shares embeddings, feed-forwards, and the training objective with a RoPE full-attention baseline. The symbolic table is a separate prototype for exact recall.
+
+Batch-one FP32 CPU inference on the Ryzen 7 7800X3D, one PyTorch thread, 512-token prefill chunks, two layers, width 64, and a 256-token vocabulary:
+
+| Total tokens | Prefill tokens/s | Greedy decode median | Persistent state tensors |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 205K | 310 µs | 2 KiB |
+| 256,000 | 222K | 325 µs | 2 KiB |
+| 1,000,000 | 222K | 321 µs | 2 KiB |
+
+Each row times random-input prefill and 128 generated tokens on the randomly initialized model. Persistent state counts the tensors carried between chunks and excludes weights and transient activations. At one million tokens, replacing the general CPU convolution dispatch with an equivalent per-channel dot product for single-token input reduced the median from **456 µs to 321 µs**. The streaming equivalence test compares logits with full-prefix computation. The benchmark measures model execution at the context limit. Recall quality at that length remains open.
+
+## First training comparison
+
+```sh
+python -m saturn.train --steps 600
+python -m saturn.train --steps 150 --length 512 --batch-size 4 --eval-lengths 512 1024
+python -m saturn.train --text Mercury/README.md --steps 400 --eval-lengths 128 512
+```
+
+Both models received the same generated sequences and token budgets at each of three seeds. On this CPU with four PyTorch threads, median training throughput at length 128 was **106K tokens/s for Saturn and 91K for full attention** over 614,400 tokens per run. At length 512 it was **144K and 86K**, respectively, over 307,200 tokens per run. The synthetic models have 104,320 and 103,552 parameters.
+
+In the 128-token training run, both architectures solved **135/2,304** held-out value queries at length 128. The uniform guess rate is 1/16. During that run, the shared synthetic objective trained the easy token patterns much faster than it taught either model to bind keys to values. A useful recall comparison needs a baseline that demonstrably learns the task.
+
+As a byte-level smoke test, we used Mercury's README at commit `e86d4e6`, with line endings normalized and the final 1,845 bytes held out. The three-seed median perplexities at lengths 128 and 512 were **10.56 and 11.55** for Saturn, and **10.80 and 19.79** for full attention. This single-document corpus measures the byte training path and is too small to establish a language-model quality difference. [Mercury README at the tested revision](https://github.com/ValeroisAI/Mercury/blob/e86d4e6f1689d71ed7838da8794b7c21f265a6c2/README.md)
+
 ## Next experiment
 
-Train a small causal model that learns when to write and which key to query from token embeddings. Use matched token, parameter, and training budgets for full attention, Gated DeltaNet, and the Saturn variant. Report held-out language-model perplexity and multi-query recall by key age and working-set size, alongside prefill, decode, and measured memory. Compare under the same latency budget before making a model-quality claim. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Build a controlled associative-recall task on which full attention reliably learns the bindings, then test a learned key-value memory alongside the diagonal mixer. Compare full attention, Gated DeltaNet, and Saturn at matched training budgets. Report held-out perplexity, recall by key age and working-set size, prefill, decode, and peak memory. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
