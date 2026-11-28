@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import torch
@@ -77,6 +78,15 @@ class KVCacheTests(unittest.TestCase):
             torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-6)
         removed = 2 * 2 * 97 * (13 - 5) * 4
         self.assertEqual(compact.tensor_bytes, normal.tensor_bytes - removed)
+
+    @torch.inference_mode()
+    def test_product_gate_attention_cache_matches_complete_prefix(self):
+        config = replace(self.config, write_gate_combine="product")
+        model = CausalLM(config, "memory_attention").eval()
+        cache = model.start_cache(97, compact_values=True)
+        left = model.stream_cached(self.tokens[:, :56], cache)
+        right = model.stream_cached(self.tokens[:, 56:], cache)
+        torch.testing.assert_close(torch.cat((left, right), dim=1), model(self.tokens), rtol=1e-5, atol=1e-6)
 
     @torch.inference_mode()
     def test_last_logit_option_preserves_cache_and_generation(self):

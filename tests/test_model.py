@@ -143,6 +143,26 @@ class ModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "representable"):
             ModelConfig(54, write_gate_bias=float("nan"))
 
+    def test_product_gate_matches_initial_rate_and_either_factor_can_close(self):
+        for mode in ("sigmoid", "sparse"):
+            for bias in (-2.0, -1.0):
+                config = dict(width=16, layers=1, heads=2, write_gate=mode, write_gate_bias=bias)
+                combined = CausalLM(ModelConfig(54, **config), "delta").blocks[0].mixer
+                product = CausalLM(ModelConfig(54, **config, write_gate_combine="product"), "delta").blocks[0].mixer
+                features = torch.randn(2, 5, 16)
+                torch.testing.assert_close(product.write_probabilities(features),
+                                           combined.write_probabilities(features))
+        rates = product._rates(torch.tensor([[12.0, -12.0], [-12.0, 12.0], [12.0, 12.0]]))
+        torch.testing.assert_close(rates, torch.tensor([0.0, 0.0, 1.0]))
+
+    @torch.inference_mode()
+    def test_product_delta_stream_matches_complete_prefix(self):
+        model = CausalLM(ModelConfig(54, width=16, layers=1, heads=2, write_gate="sparse",
+                                     write_gate_combine="product"), "delta").eval()
+        prefix, state = model.stream(self.tokens[:, :19])
+        suffix, _ = model.stream(self.tokens[:, 19:], state)
+        torch.testing.assert_close(torch.cat((prefix, suffix), dim=1), model(self.tokens))
+
 
 class TrainingDataTests(unittest.TestCase):
     def test_address_overlap_matches_pairwise_formula_and_gradient(self):

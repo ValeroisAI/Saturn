@@ -25,6 +25,7 @@ class ModelConfig:
     value_width: int = 16
     write_gate: str = "sigmoid"
     write_gate_bias: float = -2.0
+    write_gate_combine: str = "sum"
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -39,6 +40,8 @@ class ModelConfig:
             raise ValueError("address_width and value_width must be positive")
         if self.write_gate not in ("sigmoid", "sparse"):
             raise ValueError("write_gate must be sigmoid or sparse")
+        if self.write_gate_combine not in ("sum", "product"):
+            raise ValueError("write_gate_combine must be sum or product")
         if not math.isfinite(self.write_gate_bias) or abs(self.write_gate_bias) > torch.finfo(torch.float32).max:
             raise ValueError("write_gate_bias must be representable in FP32")
 
@@ -156,12 +159,23 @@ class TokenMemoryMixer(nn.Module):
         self.attention = attention
         self.chunk = config.scan_chunk
         self.sparse_gate = config.write_gate == "sparse" and not attention
+        self.product_gate = config.write_gate_combine == "product"
         self.address = nn.Linear(config.width, config.address_width, bias=False)
         self.value = nn.Linear(config.width, config.value_width, bias=False)
         self.write_token = nn.Linear(config.width, 1)
         self.write_context = nn.Linear(config.width, 1, bias=False)
         nn.init.zeros_(self.write_token.weight)
-        nn.init.constant_(self.write_token.bias, config.write_gate_bias)
+        initial_bias = config.write_gate_bias
+        if self.product_gate:
+            rate = torch.tensor(initial_bias, dtype=torch.float64).sigmoid()
+            if self.sparse_gate:
+                rate = (1.2 * rate - 0.1).clamp(0, 1)
+            factor = rate.sqrt()
+            if self.sparse_gate:
+                factor = (factor + 0.1) / 1.2
+            # Two identical initial factors reproduce the combined reference rate.
+            initial_bias = 2 * torch.logit(factor, eps=1e-6).item()
+        nn.init.constant_(self.write_token.bias, initial_bias)
         nn.init.zeros_(self.write_context.weight)
         self.local = nn.Conv1d(config.width, config.width, config.local_width, groups=config.width)
         self.output = nn.Linear(config.value_width, config.width)
@@ -175,12 +189,19 @@ class TokenMemoryMixer(nn.Module):
         return torch.cat((past.transpose(1, 2), x), dim=1)
 
     def _gate(self, current: Tensor, two_back: Tensor) -> Tensor:
-        return (self.write_token(current) + self.write_context(two_back)).squeeze(-1)
+        context = self.write_context(two_back)
+        if self.product_gate:
+            half_bias = self.write_token.bias * 0.5
+            content = F.linear(current, self.write_token.weight, half_bias)
+            return torch.cat((content, context + half_bias), dim=-1)
+        return (self.write_token(current) + context).squeeze(-1)
 
     def _rates(self, logits: Tensor) -> Tensor:
         probabilities = logits.sigmoid()
         if self.sparse_gate:
-            return (1.2 * probabilities - 0.1).clamp(0, 1)
+            probabilities = (1.2 * probabilities - 0.1).clamp(0, 1)
+        if self.product_gate:
+            return probabilities.prod(dim=-1)
         return probabilities
 
     def write_probabilities(self, x: Tensor) -> Tensor:
@@ -196,7 +217,10 @@ class TokenMemoryMixer(nn.Module):
         position_dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
         positions = torch.arange(position, position + steps, device=k.device, dtype=position_dtype)
         positions = (positions / 256).tanh().to(k.dtype)
-        bias = (F.logsigmoid(gate) + self.recency * positions) / 12.0
+        log_gate = F.logsigmoid(gate)
+        if self.product_gate:
+            log_gate = log_gate.sum(dim=-1)
+        bias = (log_gate + self.recency * positions) / 12.0
         keys = torch.cat((k, bias.unsqueeze(-1)), dim=-1)
         queries = F.pad(q, (0, 1), value=1)
         value_width = values.size(-1)

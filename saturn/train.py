@@ -331,6 +331,8 @@ def main() -> None:
     parser.add_argument("--write-gate", choices=("sigmoid", "sparse"), default="sigmoid")
     parser.add_argument("--write-gate-bias", type=float, default=-2.0,
                         help="Initial bias of the delta or memory-attention write gate")
+    parser.add_argument("--write-gate-combine", choices=("sum", "product"), default="sum",
+                        help="Add logits or multiply separate content and context gate rates")
     parser.add_argument("--address-separation-weight", type=float, default=0.0,
                         help="Penalize squared overlap between distinct first-layer token addresses in training")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
@@ -377,6 +379,10 @@ def main() -> None:
         parser.error("eval-text requires text")
     if args.write_gate != "sigmoid" and "delta" not in args.architectures:
         parser.error("the sparse write gate requires the delta architecture")
+    if args.write_gate_combine == "product" and any(
+        architecture not in ("delta", "memory_attention") for architecture in args.architectures
+    ):
+        parser.error("a product write gate requires delta or memory_attention")
     minimum = 1 if args.text else 12
     if not all(minimum <= length <= MAX_CONTEXT for length in [args.length, *args.eval_lengths]):
         parser.error(f"all lengths must be within {minimum}..{MAX_CONTEXT}")
@@ -454,7 +460,7 @@ def main() -> None:
         config = ModelConfig(
             vocab, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
             address_width=args.address_width, value_width=args.value_width, write_gate=args.write_gate,
-            write_gate_bias=args.write_gate_bias,
+            write_gate_bias=args.write_gate_bias, write_gate_combine=args.write_gate_combine,
         )
     except ValueError as error:
         parser.error(str(error))

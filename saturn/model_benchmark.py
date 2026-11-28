@@ -106,6 +106,7 @@ def main() -> None:
     parser.add_argument("--value-width", type=int, default=16)
     parser.add_argument("--scan-chunk", type=int, default=32)
     parser.add_argument("--write-gate", choices=("sigmoid", "sparse"))
+    parser.add_argument("--write-gate-combine", choices=("sum", "product"))
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
@@ -122,19 +123,26 @@ def main() -> None:
                 parser.error("architecture does not match the checkpoint")
             if args.write_gate is not None and args.write_gate != model.config.write_gate:
                 parser.error("write-gate does not match the checkpoint")
+            if args.write_gate_combine is not None and args.write_gate_combine != model.config.write_gate_combine:
+                parser.error("write-gate-combine does not match the checkpoint")
         else:
             architecture = args.architecture or "reflex"
             gate = args.write_gate or "sigmoid"
             if gate != "sigmoid" and architecture != "delta":
                 parser.error("the sparse write gate requires the delta architecture")
+            combine = args.write_gate_combine or "sum"
+            if combine == "product" and architecture not in ("delta", "memory_attention"):
+                parser.error("a product write gate requires delta or memory_attention")
             config = ModelConfig(
                 256, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
                 address_width=args.address_width, value_width=args.value_width, write_gate=gate,
+                write_gate_combine=combine,
             )
             model = CausalLM(config, architecture).to(args.device).eval()
     except (OSError, ValueError, TypeError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
         parser.error(str(error))
     args.architecture, args.write_gate = model.architecture, model.config.write_gate
+    args.write_gate_combine = model.config.write_gate_combine
     cached = model.architecture in ("attention", "memory_attention")
     if args.compact_values and model.architecture != "memory_attention":
         parser.error("compact-values requires memory_attention")

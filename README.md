@@ -318,8 +318,26 @@ python -m saturn.train --architectures delta --write-gate sparse --write-gate-bi
 python -m saturn.eval_recall --checkpoints pair-models/delta-seed7.pt pair-models/delta-seed19.pt pair-models/delta-seed42.pt --bindings 64 --lengths 2048 --queries 12 --rewrites-per-key 0.5 --pair-noise 0.015625 --stream-lengths 1000000 --stream-pair-noise 0.015625 --stream-eval-repeats 2
 ```
 
+## Separate content and context write gates
+
+`--write-gate-combine product` maps the content token and the token two steps back to two rates, then multiplies those rates. The sparse delta variant clips each factor to [0, 1] before multiplication. Either factor can stop a write. The two factors share one trainable bias initialized to match the additive gate's effective starting rate. Both variants use 48,705 trainable parameters and a 4 KiB recurrent matrix. Shared-feature attention can use the two factors as an additive log-score bias.
+
+For comparison, run the pair-training recipe above with `--write-gate-combine product` and a distinct checkpoint directory. Both variants use the same address and payload dimensions, token budget, and distractor probability. The tests cover matched initialization, closure by either factor, and cached and recurrent stream equivalence.
+
+| Held-out test, 64 keys | Additive | Product |
+| --- | ---: | ---: |
+| 2,048 tokens, clean | 2,254/2,304 | 2,270/2,304 |
+| 1M tokens, 1.56% pair slots | 62/72 | 61/72 |
+| 1M tokens, 12.5% pair slots | 7/72 | 40/72 |
+
+In a first-layer diagnostic over all combinations of consecutive decoy values, the median across seeds of the average effective rate at the second value dropped from **0.0796 to 0.0027**. Genuine writes had a positive rate across all 16 value IDs. In the dense million-token evaluation, earlier-binding recall rose from **5/36 to 20/36**. The decoder carried 4,864 bytes of state.
+
+The dense million-token gap took a median **2.37 s** with the additive gate and **3.56 s** with the product gate. A 65,536-token gate trace showed that 126–128 of 128 chunks qualified for the current packed path in the additive runs, versus 0–4 with the product. Smaller write rates still count as active. The packed path currently permits up to 32 nonzero writes per 512-token chunk.
+
+On WikiText-2, the two-layer models gave **2.7914** and **2.7890 bits/byte** at validation length 2,048, and median training throughput was **98K** and **95K bytes/s**, for the additive and product gates respectively. In one same-prompt run at one million text tokens, prefill rates were **150K** and **145K tokens/s**. Both carried **9.5 KiB** of state.
+
 ## Next experiment
 
-Make the write decision depend on both content and a separate context gate. Compare it with the additive gate on dense unmarked pairs and real text, with the same state and training budgets. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Extend sparse execution to chunks with more than 32 active writes by grouping them in time order. Check that the optimization preserves causal logits and measure the runtime gain on the dense-pair and held-out text prompts. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
