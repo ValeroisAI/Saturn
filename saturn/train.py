@@ -105,6 +105,23 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
+def mean_squared_address_overlap(addresses: Tensor) -> Tensor:
+    """Off-diagonal mean square using the smaller of row and column Gram matrices."""
+    count, width = addresses.shape
+    if count < 2:
+        return addresses.sum() * 0
+    transposed = addresses.transpose(0, 1)
+    gram = addresses @ transposed if count <= width else transposed @ addresses
+    diagonal = addresses.square().sum(dim=1).square().sum()
+    return (gram.square().sum() - diagonal) / (count * (count - 1))
+
+
+def _address_overlap(model: CausalLM) -> Tensor:
+    block = model.blocks[0]
+    addresses = block.mixer.project_addresses(block.mix_norm(model.embedding.weight))
+    return mean_squared_address_overlap(addresses)
+
+
 @torch.inference_mode()
 def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: int, device) -> dict:
     model.eval()
@@ -218,6 +235,9 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
     model = CausalLM(config, architecture).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    addressed = architecture in ("delta", "memory_attention")
+    with torch.no_grad():
+        initial_overlap = _address_overlap(model).item() if addressed else None
     baseline = [evaluate(model, eval_corpus, length, args, seed + 2, device)
                 for length in args.eval_lengths]
     model.train()
@@ -237,12 +257,16 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
             answer_targets = batch.targets[:, batch.answer_positions]
             query_loss = F.cross_entropy(answer_logits.flatten(0, 1), answer_targets.flatten())
             loss = (1 - args.query_loss_weight) * loss + args.query_loss_weight * query_loss
+        if args.address_separation_weight:
+            loss = loss + args.address_separation_weight * _address_overlap(model)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
     _sync(device)
     elapsed = time.perf_counter() - start
     training_peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
+    with torch.no_grad():
+        final_overlap = _address_overlap(model).item() if addressed else None
     metrics = [evaluate(model, eval_corpus, length, args, seed + 2, device)
                for length in args.eval_lengths]
     checkpoint = None
@@ -258,6 +282,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
         "train_tokens_per_second": (args.steps - args.warmup) * args.batch_size * args.length / elapsed,
         "timed_seconds": elapsed,
         "cuda_peak_allocated_bytes": training_peak,
+        "address_overlap_initial": initial_overlap,
+        "address_overlap_final": final_overlap,
         "checkpoint": checkpoint,
         "initial_eval": baseline,
         "eval": metrics,
@@ -294,6 +320,8 @@ def main() -> None:
     parser.add_argument("--write-gate", choices=("sigmoid", "sparse"), default="sigmoid")
     parser.add_argument("--write-gate-bias", type=float, default=-2.0,
                         help="Initial bias of the delta or memory-attention write gate")
+    parser.add_argument("--address-separation-weight", type=float, default=0.0,
+                        help="Penalize squared overlap between distinct first-layer token addresses in training")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
     parser.add_argument("--recall-rewrites", type=int, default=0)
     parser.add_argument("--recall-queries", type=int, default=8)
@@ -322,6 +350,12 @@ def main() -> None:
         parser.error("batch sizes, eval-batches and threads must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("lr must be positive and finite")
+    if not math.isfinite(args.address_separation_weight) or args.address_separation_weight < 0:
+        parser.error("address-separation-weight must be finite and nonnegative")
+    if args.address_separation_weight and any(
+        architecture not in ("delta", "memory_attention") for architecture in args.architectures
+    ):
+        parser.error("address separation requires delta or memory_attention")
     if not 0 <= args.query_loss_weight <= 1:
         parser.error("query-loss-weight must be within 0..1")
     if args.eval_text and not args.text:

@@ -210,7 +210,7 @@ class TokenMemoryMixer(nn.Module):
     def _features(self, x: Tensor, past: Tensor | None) -> tuple[Tensor, ...]:
         steps = x.size(1)
         history = self._history(x, past)
-        projected = F.normalize(self.address(history[:, -(steps + 1):]), dim=-1, eps=1e-6)
+        projected = self.project_addresses(history[:, -(steps + 1):])
         keys, queries = projected[:, :-1], projected[:, 1:]
         payload = self.value(x)
         gate = self._gate(x, history[:, -(steps + 2):-2])
@@ -218,6 +218,9 @@ class TokenMemoryMixer(nn.Module):
         local = _local_mix(self.local, history[:, -local_steps:].transpose(1, 2), steps)
         tail = history[:, -(history.size(1) - steps):].transpose(1, 2)
         return keys, queries, payload, gate, local, tail
+
+    def project_addresses(self, x: Tensor) -> Tensor:
+        return F.normalize(self.address(x), dim=-1, eps=1e-6)
 
     def forward_cached(self, x: Tensor, cache: LayerKV, position: int) -> tuple[Tensor, Tensor]:
         keys, queries, values, gate, local, tail = self._features(x, cache.history)

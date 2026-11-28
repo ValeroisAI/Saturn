@@ -271,8 +271,31 @@ Setting `--write-gate-bias -1` when training the 128×8 model opened every label
 
 The same initialization gave **2.7906 bits/byte** at validation length 2,048 on WikiText-2. The 128×8 run with bias −2 gave 2.7890, and the 32×32 model gave 2.7802. The warm bias improved controlled recall in this sweep. The text runs did not show a corresponding quality gain.
 
+## Training with separated address vectors
+
+An optional penalty averages the squared dot products between distinct first-layer token addresses. These addresses use the same normalization and projection as the memory. The penalty covers the vocabulary without write labels and uses the smaller Gram matrix via the identity \(\|AA^\top\|_F^2 = \|A^\top A\|_F^2\). The inference model uses its existing parameters and state shape. [Finite normalized tight frames](https://doi.org/10.1023/A:1021323312367)
+
+```sh
+python -m saturn.train --architectures delta --write-gate sparse --write-gate-bias -1 --address-width 128 --value-width 8 --recall-bindings 24 --recall-rewrites 12 --recall-queries 12 --hide-query-answers --length 192 --eval-lengths 192 512 --layers 1 --steps 600 --query-loss-weight 0.9 --address-separation-weight 20 --checkpoint-dir separated-models
+```
+
+The 128×8 shape, training budget, and paired held-out settings match the earlier sweep. Counts are correct answers out of 2,304 at length 2,048 across three seeds.
+
+| Active keys | Weight 0 | Weight 2 | Weight 20 |
+| ---: | ---: | ---: | ---: |
+| 16 | 2,302 | 2,304 | 2,302 |
+| 32 | 2,240 | 2,273 | 2,294 |
+| 48 | 2,101 | 2,188 | 2,230 |
+| 64 | 1,909 | 2,023 | 2,118 |
+
+At 64 keys, weight 20 improved earlier-binding recall from **672/996 to 835/996**. Median vocabulary-wide squared overlap fell from **0.01747 to 0.00500**, and training throughput went from **171K to 165K tokens/s**. The tests compare the Gram calculation and its gradient with the explicit pairwise calculation.
+
+In the noisy million-token test, weight 20 raised recall from **29/36 to 36/36** at 32 keys and from **29/36 to 34/36** at 64 keys. At 64 keys, earlier-binding recall was **19/21**. Each stream used **4,864 bytes** of state.
+
+On WikiText-2, the two-layer byte models reached **2.7906** and **2.7914 bits/byte** at validation length 2,048, for weights 0 and 20 respectively. Median training throughput was **100K** and **97K bytes/s**. Median overlap dropped from **0.33758 to 0.01205** on this corpus and validation loss was similar across the three-seed results.
+
 ## Next experiment
 
-Reduce early-binding interference at higher memory loads and measure how the change affects training, context scaling, and the real-text loss. Use paired recall episodes and the same state budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Train on larger working sets while holding bytes, write events, and query targets per update fixed. Measure whether this closes the remaining recall gap on paired held-out episodes, then assess results on prompts with more diverse distractors. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

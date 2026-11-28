@@ -6,7 +6,7 @@ from torch.nn import functional as F
 
 from saturn.associative import delta_read_write
 from saturn.model import MAX_CONTEXT, CausalLM, ModelConfig, _scan
-from saturn.train import evaluate_stream, make_batch, recall_batch, text_batch
+from saturn.train import evaluate_stream, make_batch, mean_squared_address_overlap, recall_batch, text_batch
 
 
 class ScanTests(unittest.TestCase):
@@ -145,6 +145,22 @@ class ModelTests(unittest.TestCase):
 
 
 class TrainingDataTests(unittest.TestCase):
+    def test_address_overlap_matches_pairwise_formula_and_gradient(self):
+        torch.manual_seed(5)
+        for count, width in ((9, 4), (4, 9)):
+            addresses = torch.randn(count, width, dtype=torch.float64)
+            addresses[0].zero_()
+            addresses = F.normalize(addresses, dim=-1).requires_grad_()
+            gram = addresses @ addresses.transpose(0, 1)
+            mask = ~torch.eye(count, dtype=torch.bool)
+            expected = gram[mask].square().mean()
+            actual = mean_squared_address_overlap(addresses)
+            torch.testing.assert_close(actual, expected)
+            actual_grad, = torch.autograd.grad(actual, addresses)
+            expected_grad, = torch.autograd.grad(expected, addresses)
+            torch.testing.assert_close(actual_grad, expected_grad)
+        self.assertEqual(mean_squared_address_overlap(torch.ones(1, 4)).item(), 0.0)
+
     def test_associative_queries_have_distinct_keys_and_correct_targets(self):
         batch = recall_batch(128, 4, torch.Generator().manual_seed(7))
         for inputs, targets in zip(batch.tokens, batch.targets):
