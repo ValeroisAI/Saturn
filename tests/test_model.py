@@ -109,6 +109,23 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(state.position, 65)
         torch.testing.assert_close(torch.cat(pieces, dim=1), model(self.tokens), rtol=1e-5, atol=1e-6)
 
+    def test_sparse_gate_zero_write_fast_path_matches_dense_causal_math(self):
+        config = ModelConfig(54, width=16, layers=1, heads=2, write_gate="sparse")
+        model = CausalLM(config, "delta").eval()
+        mixer = model.blocks[0].mixer
+        rates = mixer._rates(torch.tensor([-10.0, -2.0, 10.0]))
+        self.assertEqual(rates[0].item(), 0.0)
+        self.assertGreater(rates[1].item(), 0.0)
+        self.assertEqual(rates[2].item(), 1.0)
+        with torch.no_grad():
+            _, state = model.stream(self.tokens[:, :32])
+            mixer.write_token.bias.fill_(-15)
+            fast, fast_state = model.stream(self.tokens[:, 32:], state)
+        dense, dense_state = model.stream(self.tokens[:, 32:], state)
+        self.assertIs(fast_state.layers[0].memory, state.layers[0].memory)
+        torch.testing.assert_close(fast, dense)
+        torch.testing.assert_close(dense_state.layers[0].memory, fast_state.layers[0].memory)
+
 
 class TrainingDataTests(unittest.TestCase):
     def test_associative_queries_have_distinct_keys_and_correct_targets(self):
@@ -135,6 +152,20 @@ class TrainingDataTests(unittest.TestCase):
         torch.testing.assert_close(original.targets, masked.targets)
         differences = (original.tokens != masked.tokens).nonzero()[:, 1]
         self.assertEqual(sorted(set(differences.tolist())), (original.answer_positions[:-1] + 1).tolist())
+
+    def test_key_noise_changes_only_the_gap_and_keeps_next_token_targets_aligned(self):
+        def batch(probability):
+            rng = torch.Generator().manual_seed(7)
+            return make_batch(None, 64, 2, rng, torch.device("cpu"), (8, 2, 6), key_noise=probability)
+        original, noisy = batch(0), batch(1)
+        start = int(original.write_positions[-1]) + 1
+        stop = int(original.answer_positions[0]) - 1
+        self.assertTrue((noisy.tokens[:, start:stop] < 64).all())
+        torch.testing.assert_close(noisy.tokens[:, :start], original.tokens[:, :start])
+        torch.testing.assert_close(noisy.tokens[:, stop:], original.tokens[:, stop:])
+        torch.testing.assert_close(noisy.targets[:, : -1], noisy.tokens[:, 1:])
+        torch.testing.assert_close(noisy.targets[:, noisy.answer_positions],
+                                   original.targets[:, original.answer_positions])
 
     def test_stream_recall_scores_match_the_complete_sequence(self):
         torch.manual_seed(42)

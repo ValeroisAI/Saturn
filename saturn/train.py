@@ -66,19 +66,32 @@ def text_batch(corpus: Tensor, length: int, batch_size: int, rng: torch.Generato
     return Batch(sequence[:, :-1], sequence[:, 1:])
 
 
+def _with_key_noise(filler: Tensor, probability: float, rng: torch.Generator) -> tuple[Tensor, Tensor]:
+    selected = torch.rand(filler.shape, generator=rng) < probability
+    keys = torch.randint(64, filler.shape, generator=rng)
+    return torch.where(selected, keys, filler), selected
+
+
 def make_batch(
     corpus: Tensor | None, length: int, batch_size: int, rng: torch.Generator, device: torch.device,
     episode_spec: tuple[int, int, int] | None = None, hide_query_answers: bool = False,
+    key_noise: float = 0.0, noise_rng: torch.Generator | None = None,
 ) -> Batch:
     if episode_spec is not None:
         episode = make_token_episode(length, batch_size, *episode_spec, rng)
-        tokens = episode.tokens
+        tokens, targets = episode.tokens, episode.targets
+        if key_noise:
+            start, stop = episode.write_positions[-1].item() + 1, episode.answer_positions[0].item() - 1
+            noisy, _ = _with_key_noise(tokens[:, start:stop], key_noise, rng if noise_rng is None else noise_rng)
+            tokens, targets = tokens.clone(), targets.clone()
+            tokens[:, start:stop] = noisy
+            targets[:, start - 1:stop - 1] = noisy
         if hide_query_answers:
             tokens = tokens.clone()
             previous_answers = episode.answer_positions + 1
             tokens[:, previous_answers[previous_answers < length]] = token_vocab_size() - 1
         return Batch(
-            tokens, episode.targets, episode.answer_positions, episode.is_older,
+            tokens, targets, episode.answer_positions, episode.is_older,
             episode.rewritten, episode.write_positions,
         ).to(device)
     if corpus is None:
@@ -95,16 +108,18 @@ def _sync(device: torch.device) -> None:
 def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: int, device) -> dict:
     model.eval()
     rng = torch.Generator().manual_seed(seed)
+    noise_rng = torch.Generator().manual_seed(seed ^ 0xCA51)
     token_loss, answer_loss = [], []
     correct = {"earlier": 0, "later": 0}
     totals = {"earlier": 0, "later": 0}
     if args.eval_episode is not None:
         correct.update(original=0, rewritten=0)
         totals.update(original=0, rewritten=0)
-    gates = {"write": [], "elsewhere": []}
+    gates = {}
+    gate_activity = {}
     for _ in range(args.eval_batches):
         batch = make_batch(corpus, length, args.batch_size, rng, device,
-                           args.eval_episode, args.hide_query_answers)
+                           args.eval_episode, args.hide_query_answers, args.recall_key_noise, noise_rng)
         logits = model(batch.tokens)
         token_loss.append(F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten()).item())
         if batch.answer_positions is not None:
@@ -118,23 +133,32 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
             for label, mask in groups.items():
                 correct[label] += (matches & mask).sum().item()
                 totals[label] += mask.sum().item()
-        if batch.write_positions is not None and model.architecture in ("delta", "memory_attention"):
+        if model.architecture in ("delta", "memory_attention"):
             block = model.blocks[0]
             probs = block.mixer.write_probabilities(block.mix_norm(model.embedding(batch.tokens)))
-            selected = torch.zeros(length, dtype=torch.bool, device=device)
-            selected[batch.write_positions] = True
-            gates["write"].append(probs[:, selected].mean().item())
-            gates["elsewhere"].append(probs[:, ~selected].mean().item())
+            gate_groups = {"all": probs}
+            if batch.write_positions is not None:
+                selected = torch.zeros(length, dtype=torch.bool, device=device)
+                selected[batch.write_positions] = True
+                gate_groups = {"write": probs[:, selected], "elsewhere": probs[:, ~selected]}
+            for label, rates in gate_groups.items():
+                gates.setdefault(label, []).append(rates.mean().item())
+                gate_activity.setdefault(label, []).append(rates.gt(0).float().mean().item())
 
     loss = statistics.mean(token_loss)
     result = {"length": length, "loss": loss, "perplexity": math.exp(loss)}
+    if corpus is not None:
+        result["bits_per_byte"] = loss / math.log(2)
     if answer_loss:
         result.update(
             answer_loss=statistics.mean(answer_loss),
             recall={label: {"correct": correct[label], "queries": totals[label]} for label in correct},
         )
-    if gates["write"]:
+    if gates:
         result["first_layer_gate"] = {label: statistics.mean(values) for label, values in gates.items()}
+        result["first_layer_gate_active_fraction"] = {
+            label: statistics.mean(values) for label, values in gate_activity.items()
+        }
     return result
 
 
@@ -157,9 +181,7 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
         steps = min(512, filler_length - offset)
         filler = token_vocab_size() - 4 + torch.randint(4, (1, steps), generator=rng)
         if args.stream_key_noise:
-            selected = torch.rand((1, steps), generator=distractor_rng) < args.stream_key_noise
-            keys = torch.randint(64, (1, steps), generator=distractor_rng)
-            filler = torch.where(selected, keys, filler)
+            filler, selected = _with_key_noise(filler, args.stream_key_noise, distractor_rng)
             key_distractors += selected.sum().item()
         _, state = model.stream(filler.to(device), state)
     outputs, state = model.stream(batch.tokens[:, prefix:], state)
@@ -175,6 +197,7 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
     }
     return {
         "length": length,
+        "episode_seed": seed,
         "filler_tokens": filler_length,
         "key_distractors": key_distractors,
         "state_tensor_bytes": state_bytes,
@@ -190,6 +213,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
     train_corpus, eval_corpus = datasets
     torch.manual_seed(seed)
     rng = torch.Generator().manual_seed(seed + 1)
+    noise_rng = torch.Generator().manual_seed((seed + 1) ^ 0xCA51)
     model = CausalLM(config, architecture).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
@@ -203,7 +227,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
             _sync(device)
             start = time.perf_counter()
         batch = make_batch(train_corpus, args.length, args.batch_size, rng, device,
-                           args.train_episode, args.hide_query_answers)
+                           args.train_episode, args.hide_query_answers, args.recall_key_noise, noise_rng)
         optimizer.zero_grad(set_to_none=True)
         logits = model(batch.tokens)
         loss = F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten())
@@ -231,8 +255,9 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
         "initial_eval": baseline,
         "eval": metrics,
         "stream_eval": [
-            evaluate_stream(model, length, args, seed + 3, device)
+            evaluate_stream(model, length, args, seed + 3 + 1009 * repeat, device)
             for length in args.stream_eval_lengths
+            for repeat in range(args.stream_eval_repeats)
         ] if architecture in ("reflex", "delta") else [],
     }
 
@@ -240,6 +265,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--text", type=Path, help="Normalize CRLF and hold out the final 10%% of bytes")
+    parser.add_argument("--eval-text", type=Path, help="Use this separate validation split with --text")
     parser.add_argument("--architectures", nargs="+", choices=("attention", "reflex", "delta", "memory_attention"),
                         default=["attention", "reflex"])
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
@@ -256,6 +282,7 @@ def main() -> None:
     parser.add_argument("--address-width", type=int, default=64)
     parser.add_argument("--value-width", type=int, default=16)
     parser.add_argument("--scan-chunk", type=int, default=32)
+    parser.add_argument("--write-gate", choices=("sigmoid", "sparse"), default="sigmoid")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
     parser.add_argument("--recall-rewrites", type=int, default=0)
     parser.add_argument("--recall-queries", type=int, default=8)
@@ -263,8 +290,12 @@ def main() -> None:
     parser.add_argument("--eval-recall-rewrites", type=int)
     parser.add_argument("--hide-query-answers", action="store_true",
                         help="Remove earlier query answers from the model input")
+    parser.add_argument("--recall-key-noise", type=float, default=0.0,
+                        help="Fraction of training and short-evaluation gap replaced by standalone keys")
     parser.add_argument("--stream-eval-lengths", type=int, nargs="+", default=[],
                         help="Evaluate long distance recall incrementally on fixed-state models")
+    parser.add_argument("--stream-eval-repeats", type=int, default=1,
+                        help="Independent held-out episodes per training seed and stream length")
     parser.add_argument("--stream-key-noise", type=float, default=0.0,
                         help="Fraction of streaming filler replaced by individual key tokens")
     parser.add_argument("--query-loss-weight", type=float, default=0.5)
@@ -280,6 +311,10 @@ def main() -> None:
         parser.error("lr must be positive and finite")
     if not 0 <= args.query_loss_weight <= 1:
         parser.error("query-loss-weight must be within 0..1")
+    if args.eval_text and not args.text:
+        parser.error("eval-text requires text")
+    if args.write_gate != "sigmoid" and "delta" not in args.architectures:
+        parser.error("the sparse write gate requires the delta architecture")
     minimum = 1 if args.text else 12
     if not all(minimum <= length <= MAX_CONTEXT for length in [args.length, *args.eval_lengths]):
         parser.error(f"all lengths must be within {minimum}..{MAX_CONTEXT}")
@@ -305,8 +340,12 @@ def main() -> None:
         minimum_stream = 3 * sum(args.eval_episode) - 1
         if any(not minimum_stream <= length <= MAX_CONTEXT for length in args.stream_eval_lengths):
             parser.error(f"stream eval lengths must be within {minimum_stream}..{MAX_CONTEXT}")
+    if args.stream_eval_repeats < 1 or (args.stream_eval_repeats != 1 and not args.stream_eval_lengths):
+        parser.error("stream-eval-repeats must be positive and requires stream eval")
     if not 0 <= args.stream_key_noise <= 1 or (args.stream_key_noise and not args.stream_eval_lengths):
         parser.error("stream-key-noise must be within 0..1 and requires stream eval")
+    if not 0 <= args.recall_key_noise <= 1 or (args.recall_key_noise and args.train_episode is None):
+        parser.error("recall-key-noise must be within 0..1 and requires recall-bindings")
 
     torch.set_num_threads(args.threads)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu")
@@ -317,22 +356,36 @@ def main() -> None:
     train_corpus = eval_corpus = None
     corpus = None
     if args.text:
-        content = bytearray(args.text.read_bytes().replace(b"\r\n", b"\n"))
-        boundary = len(content) * 9 // 10
-        if boundary <= args.length or len(content) - boundary <= max(args.eval_lengths):
+        try:
+            content = bytearray(args.text.read_bytes().replace(b"\r\n", b"\n"))
+            validation = (bytearray(args.eval_text.read_bytes().replace(b"\r\n", b"\n"))
+                          if args.eval_text else None)
+        except OSError as error:
+            parser.error(f"could not read text split: {error}")
+        if validation is not None:
+            train_bytes, held_out_bytes = content, validation
+            if train_bytes == held_out_bytes:
+                parser.error("text and eval-text must contain distinct training and validation data")
+        else:
+            boundary = len(content) * 9 // 10
+            train_bytes, held_out_bytes = content[:boundary], content[boundary:]
+        if len(train_bytes) <= args.length or len(held_out_bytes) <= max(args.eval_lengths):
             parser.error("text must provide train and held-out splits longer than their context lengths")
-        tokens = torch.frombuffer(content, dtype=torch.uint8).to(torch.long)
-        train_corpus, eval_corpus = tokens[:boundary], tokens[boundary:]
+        train_corpus = torch.frombuffer(train_bytes, dtype=torch.uint8).to(torch.long)
+        eval_corpus = torch.frombuffer(held_out_bytes, dtype=torch.uint8).to(torch.long)
         corpus = {
-            "sha256": hashlib.sha256(content).hexdigest(),
-            "train_bytes": boundary,
-            "held_out_bytes": len(content) - boundary,
+            "train_bytes": len(train_bytes),
+            "held_out_bytes": len(held_out_bytes),
+            "train_sha256": hashlib.sha256(train_bytes).hexdigest(),
+            "held_out_sha256": hashlib.sha256(held_out_bytes).hexdigest(),
         }
+        if not args.eval_text:
+            corpus["sha256"] = hashlib.sha256(content).hexdigest()
     try:
         vocab = 256 if args.text else token_vocab_size(64, 16) if args.train_episode else _VOCAB
         config = ModelConfig(
             vocab, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
-            address_width=args.address_width, value_width=args.value_width,
+            address_width=args.address_width, value_width=args.value_width, write_gate=args.write_gate,
         )
     except ValueError as error:
         parser.error(str(error))

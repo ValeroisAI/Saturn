@@ -82,6 +82,7 @@ def main() -> None:
     parser.add_argument("--address-width", type=int, default=64)
     parser.add_argument("--value-width", type=int, default=16)
     parser.add_argument("--scan-chunk", type=int, default=32)
+    parser.add_argument("--write-gate", choices=("sigmoid", "sparse"), default="sigmoid")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
@@ -89,12 +90,14 @@ def main() -> None:
         parser.error("chunk, decode-steps and threads must be positive")
     if any(not args.decode_steps < length <= MAX_CONTEXT for length in args.lengths):
         parser.error("lengths must exceed decode-steps and respect the model context limit")
+    if args.write_gate != "sigmoid" and args.architecture != "delta":
+        parser.error("the sparse write gate requires the delta architecture")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable")
     try:
         config = ModelConfig(
             256, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
-            address_width=args.address_width, value_width=args.value_width,
+            address_width=args.address_width, value_width=args.value_width, write_gate=args.write_gate,
         )
     except ValueError as error:
         parser.error(str(error))

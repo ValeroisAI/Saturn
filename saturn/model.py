@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
-from .associative import delta_read_write
+from .associative import delta_read_packed, delta_read_write
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,7 @@ class ModelConfig:
     max_context: int = MAX_CONTEXT
     address_width: int = 64
     value_width: int = 16
+    write_gate: str = "sigmoid"
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -34,6 +35,8 @@ class ModelConfig:
             raise ValueError(f"max_context must be within 1..{MAX_CONTEXT}")
         if min(self.address_width, self.value_width) < 1:
             raise ValueError("address_width and value_width must be positive")
+        if self.write_gate not in ("sigmoid", "sparse"):
+            raise ValueError("write_gate must be sigmoid or sparse")
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,7 @@ class TokenMemoryMixer(nn.Module):
         super().__init__()
         self.attention = attention
         self.chunk = config.scan_chunk
+        self.sparse_gate = config.write_gate == "sparse" and not attention
         self.address = nn.Linear(config.width, config.address_width, bias=False)
         self.value = nn.Linear(config.width, config.value_width, bias=False)
         self.write_token = nn.Linear(config.width, 1)
@@ -168,10 +172,16 @@ class TokenMemoryMixer(nn.Module):
     def _gate(self, current: Tensor, two_back: Tensor) -> Tensor:
         return (self.write_token(current) + self.write_context(two_back)).squeeze(-1)
 
+    def _rates(self, logits: Tensor) -> Tensor:
+        probabilities = logits.sigmoid()
+        if self.sparse_gate:
+            return (1.2 * probabilities - 0.1).clamp(0, 1)
+        return probabilities
+
     def write_probabilities(self, x: Tensor) -> Tensor:
-        """Inspect first-pass gates for a prefix, independently of supervision."""
+        """Inspect effective write rates for a prefix, independently of supervision."""
         steps = x.size(1)
-        return self._gate(x, self._history(x, None)[:, -(steps + 2):-2]).sigmoid()
+        return self._rates(self._gate(x, self._history(x, None)[:, -(steps + 2):-2]))
 
     def _attention(self, q: Tensor, k: Tensor, values: Tensor, gate: Tensor) -> Tensor:
         # Bound the learned position bias so unseen lengths do not drown out content scores.
@@ -205,20 +215,33 @@ class TokenMemoryMixer(nn.Module):
 
         dtype = torch.float64 if payload.dtype == torch.float64 else torch.float32
         keys, queries, payload = keys.to(dtype), queries.to(dtype), payload.to(dtype)
-        rates = gate.to(dtype).sigmoid()
+        rates = self._rates(gate.to(dtype))
         memory = (keys.new_zeros(x.size(0), keys.size(-1), payload.size(-1))
                   if state is None else state.memory)
-        reads = []
-        for offset in range(0, steps, self.chunk):
-            block = slice(offset, offset + self.chunk)
-            read, memory = delta_read_write(
-                memory, keys[:, block], payload[:, block], queries[:, block], rates[:, block],
-            )
-            reads.append(read)
-        output = local + self.output(torch.cat(reads, dim=1).to(local.dtype))
+        output, memory = self._update_memory(memory, keys, payload, queries, rates)
+        output = local + self.output(output.to(local.dtype))
         past_steps = history.size(1) - steps
         tail = history[:, -past_steps:].transpose(1, 2).clone(memory_format=torch.contiguous_format)
         return output, LayerState(memory, tail)
+
+    def _update_memory(
+        self, memory: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        if self.sparse_gate and rates.device.type == "cpu" and not torch.is_grad_enabled():
+            if not rates.any():
+                return queries @ memory, memory
+            if rates.size(0) == 1 and rates.size(1) >= self.chunk:
+                positions = rates[0].nonzero().flatten()
+                if positions.numel() <= min(self.chunk, rates.size(1) // 2):
+                    return delta_read_packed(memory, keys, values, queries, rates, positions)
+        reads = []
+        for offset in range(0, keys.size(1), self.chunk):
+            block = slice(offset, offset + self.chunk)
+            read, memory = delta_read_write(
+                memory, keys[:, block], values[:, block], queries[:, block], rates[:, block],
+            )
+            reads.append(read)
+        return torch.cat(reads, dim=1), memory
 
 
 class AttentionMixer(nn.Module):

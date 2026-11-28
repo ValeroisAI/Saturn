@@ -35,6 +35,20 @@ def delta_read_write(
     return queries @ state + influence @ corrections, state + transposed @ corrections
 
 
+def delta_read_packed(
+    state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, positions: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Skip known-zero writes while preserving their original causal positions."""
+    keys = keys.index_select(1, positions)
+    values = values.index_select(1, positions)
+    rates = rates.index_select(1, positions)
+    corrections = _delta_corrections(state, keys, values, rates)
+    transposed = keys.transpose(-1, -2)
+    before_write = torch.arange(queries.size(1), device=queries.device)[:, None] < positions[None, :]
+    influence = (queries @ transposed).masked_fill(before_write, 0)
+    return queries @ state + influence @ corrections, state + transposed @ corrections
+
+
 class AssociativeRecall(nn.Module):
     """Compare readers with common learned features and explicit write events.
 

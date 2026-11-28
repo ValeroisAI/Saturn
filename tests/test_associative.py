@@ -3,11 +3,25 @@ import unittest
 import torch
 from torch.nn import functional as F
 
-from saturn.associative import AssociativeRecall, delta_write
+from saturn.associative import AssociativeRecall, delta_read_packed, delta_read_write, delta_write
 from saturn.recall_benchmark import evaluate_long_stream
 
 
 class AssociativeTests(unittest.TestCase):
+    def test_packed_writes_keep_true_causal_positions(self):
+        rng = torch.Generator().manual_seed(13)
+        state = torch.randn(1, 8, 4, generator=rng)
+        queries = F.normalize(torch.randn(1, 75, 8, generator=rng), dim=-1)
+        keys = F.normalize(torch.randn(1, 75, 8, generator=rng), dim=-1)
+        values = torch.randn(1, 75, 4, generator=rng)
+        positions = torch.tensor([0, 11, 29, 32, 66, 74])
+        rates = torch.zeros(1, 75)
+        rates[:, positions] = 0.7
+        packed, final = delta_read_packed(state, keys, values, queries, rates, positions)
+        expected, expected_state = delta_read_write(state, keys, values, queries, rates)
+        torch.testing.assert_close(packed, expected)
+        torch.testing.assert_close(final, expected_state)
+
     def test_delta_block_matches_sequential_outputs_and_gradients(self):
         rng = torch.Generator().manual_seed(13)
         keys = F.normalize(torch.randn(2, 9, 5, dtype=torch.float64, generator=rng), dim=-1)

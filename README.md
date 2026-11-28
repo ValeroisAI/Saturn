@@ -146,8 +146,50 @@ Replacing about 1.56% of gap tokens with standalone key IDs cut recall to **9/24
 
 The separate two-layer execution benchmark stored **9.5 KiB** and processed about **142K prefill tokens/s** at the one-million-token limit on one CPU thread. A direct single-token delta update reduced the sampled greedy median from **410 µs to 394 µs**. The optimized block still matches the sequential update and produces the same logits across chunk boundaries within floating-point tolerance.
 
+## Exact zero-write gating
+
+The sparse delta gate stretches and clips the sigmoid to produce exact zeros and ones. It learns from next-token loss. Its CPU inference path skips the update when every rate is zero. For a single stream with few active writes, it packs the nonzero writes and keeps their original time positions for causal reads. The dense training path handles gradients through the gate. [Related stretch-and-clip gate formulation](https://arxiv.org/abs/1712.01312)
+
+```sh
+python -m saturn.train --architectures delta --write-gate sparse --recall-bindings 16 --recall-rewrites 8 --recall-queries 8 --hide-query-answers --length 128 --eval-lengths 128 512 --stream-eval-lengths 256000 1000000 --stream-key-noise 0.015625 --layers 1 --batch-size 16 --eval-batches 8 --steps 600 --query-loss-weight 0.9
+```
+
+`--recall-key-noise 0.125` injects standalone keys into the short training and evaluation gaps. `--stream-key-noise` controls the independent long-gap test. Three seeds, eight queries per stream in the initial ablation:
+
+| Write gate | Standalone key probability during training | 128-token correct | 256K-token correct | 1M-token correct |
+| --- | ---: | ---: | ---: | ---: |
+| Sigmoid | 12.5% | 3,059/3,072 | 8/24 | 2/24 |
+| Sparse | 0% | 3,059/3,072 | 24/24 | 24/24 |
+| Sparse | 12.5% | 3,065/3,072 | 18/24 | 16/24 |
+
+The sparse clean-trained model used nonzero rates for all real writes and for about 2.5% of other positions in held-out 512-token episodes. The noisy-training run learned a different gate pattern and varied across seeds. Short accuracy alone did not predict million-token recall.
+
+With `--stream-eval-repeats 4`, the clean-trained sparse model answered **96/96** queries across twelve million-token streams with roughly 15,600 standalone distractor keys per stream. This included **41/41** queries from the earlier half of writes and **40/40** queries whose bindings had been rewritten. Persistent state remained **4,864 bytes** per stream. Median timed filler and query latency was **1.85 s** on the CPU.
+
+A controlled CPU run on a one-layer, width-64 model used identical weights and a 512-token chunk with all rates zero. Skipping the update reduced chunk time from **2.31 ms to 1.08 ms** over seven repeats. With 16 nonzero writes per 512 tokens, the isolated memory update went from **1.22 ms to 0.15 ms** by packing the active positions. Both optimizations match the dense path within floating-point tolerance.
+
+## WikiText-2 byte prediction
+
+The text runner accepts a separate validation file and records both split hashes. The trial uses the official `wikitext-2-raw-v1` train and validation splits from revision `b08601e04326c79dfdd32d625aee71d232d685c3`, reconstructed from the Parquet text column with LF line endings. Validation has 1,145,547 bytes and training has 10,927,796. [Pinned WikiText-2 source](https://huggingface.co/datasets/Salesforce/wikitext/tree/b08601e04326c79dfdd32d625aee71d232d685c3/wikitext-2-raw-v1)
+
+```sh
+python -m saturn.train --text train.txt --eval-text validation.txt --length 256 --eval-lengths 256 1024 --layers 2 --batch-size 8 --eval-batches 16 --steps 500 --architectures attention reflex memory_attention delta --write-gate sparse
+```
+
+Each model saw 1,024,000 training bytes per seed at context 256, with three seeds and a matched stream of random training windows. The table reports median bits per byte on validation windows and median CPU training throughput on four threads.
+
+| Model | Parameters | 256-token validation | 1,024-token validation | Training bytes/s |
+| --- | ---: | ---: | ---: | ---: |
+| RoPE full attention | 116,480 | 2.996 | 4.067 | 104K |
+| Diagonal reflex | 117,248 | 2.643 | 2.663 | 136K |
+| Full attention with shared memory features | 96,516 | 2.567 | 2.535 | 125K |
+| Delta, sigmoid gate | 96,514 | 2.612 | 2.634 | 92K |
+| Delta, sparse gate | 96,514 | 2.606 | 2.634 | 92K |
+
+The full-attention model with shared memory features had the lowest validation loss and trained faster than delta in this budget. Sparse and sigmoid delta had the same median loss at length 1,024 to three decimals. The first-layer sparse gate remained active at 46–98% of validation positions across the three seeds. Real text shows much denser writes than the controlled recall task.
+
 ## Next experiment
 
-Train with unmarked distractor keys and test whether a gate with exact zero writes protects old bindings without hurting text prediction. Compare the token-gated delta model with full attention and the diagonal model on a larger held-out text corpus. Measure prefill and decode under the same precision and batch settings. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Measure the recall and language modeling trade-off under a larger training budget and more varied prompts. Compare streaming prefill and decode with a cached full-attention implementation under the same precision and batch settings. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
