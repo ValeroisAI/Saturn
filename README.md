@@ -336,8 +336,16 @@ The dense million-token gap took a median **2.37 s** with the additive gate and 
 
 On WikiText-2, the two-layer models gave **2.7914** and **2.7890 bits/byte** at validation length 2,048, and median training throughput was **98K** and **95K bytes/s**, for the additive and product gates respectively. In one same-prompt run at one million text tokens, prefill rates were **150K** and **145K tokens/s**. Both carried **9.5 KiB** of state.
 
+## Grouped sparse writes
+
+The batch-one CPU path packs active writes into time-ordered groups of at most the scan block size. Each group's physical window ends before the next group's first write. The packed reader keeps the original causal positions, and the next group starts from the previous group's final state. The grouped route is used up to 37.5% active writes, with the short one-group path and the dense scan handling the other cases.
+
+On a 512-token memory update with the 128×8 shape, the old route and grouped route took **797 µs and 305 µs** at 48 active writes and **833 µs and 593 µs** at 152 active writes. At 192 writes, grouped execution was faster in separate probes of all three previously tested state shapes. At 256 active writes the dense route was faster in the 128×8 probe.
+
+Using the saved product-gate checkpoints, the median million-token dense-gap time fell from **3.57 s to 2.60 s** over six paired CPU trials. Recall was **40/72** in both passes, with identical scores in every episode. On an 8,192-token dense-pair prefix from a saved checkpoint, the maximum absolute logit difference was **3.34e-6**. The two-layer WikiText-2 checkpoint ran at **149K** and **147K prefill tokens/s** in the corresponding two-run median at one million tokens, with **9.5 KiB** of persistent state.
+
 ## Next experiment
 
-Extend sparse execution to chunks with more than 32 active writes by grouping them in time order. Check that the optimization preserves causal logits and measure the runtime gain on the dense-pair and held-out text prompts. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Measure whether penalizing memory drift across a known synthetic distractor gap can improve dense-pair recall. Keep write decisions learned from tokens and compare against the same product-gate model and training budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

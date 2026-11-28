@@ -83,6 +83,27 @@ def delta_read_packed(
     return queries @ state + influence @ corrections, state + transposed @ corrections
 
 
+def delta_read_grouped(
+    state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor,
+    positions: Tensor, chunk: int,
+) -> tuple[Tensor, Tensor]:
+    """Apply bounded groups of active writes while reading every original token."""
+    if positions.numel() <= chunk:
+        return delta_read_packed(state, keys, values, queries, rates, positions)
+
+    # The query at the next group's first write belongs in that group.
+    boundaries = [0, *positions[chunk::chunk].tolist(), queries.size(1)]
+    reads = []
+    for group, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
+        window = slice(start, end)
+        active = positions[group * chunk:(group + 1) * chunk] - start
+        output, state = delta_read_packed(
+            state, keys[:, window], values[:, window], queries[:, window], rates[:, window], active,
+        )
+        reads.append(output)
+    return torch.cat(reads, dim=1), state
+
+
 class AssociativeRecall(nn.Module):
     """Compare readers with common learned features and explicit write events.
 

@@ -3,11 +3,28 @@ import unittest
 import torch
 from torch.nn import functional as F
 
-from saturn.associative import AssociativeRecall, delta_read_packed, delta_read_write, delta_scan, delta_write
+from saturn.associative import (
+    AssociativeRecall, delta_read_grouped, delta_read_packed, delta_read_write, delta_scan, delta_write,
+)
 from saturn.recall_benchmark import evaluate_long_stream
 
 
 class AssociativeTests(unittest.TestCase):
+    def test_grouped_writes_preserve_reads_at_boundaries_and_final_state(self):
+        rng = torch.Generator().manual_seed(19)
+        state = torch.randn(1, 8, 4, generator=rng)
+        keys = F.normalize(torch.randn(1, 257, 8, generator=rng), dim=-1)
+        queries = F.normalize(torch.randn(1, 257, 8, generator=rng), dim=-1)
+        values = torch.randn(1, 257, 4, generator=rng)
+        positions = torch.tensor([4, 5, 6, 7, 19, 120, 121, 122, 253, 254, 256])
+        rates = torch.zeros(1, 257)
+        rates[:, positions] = torch.rand(1, len(positions), generator=rng)
+        expected, final = delta_scan(state, keys, values, queries, rates, chunk=8)
+        for chunk in (1, 3, 8, 16):
+            output, updated = delta_read_grouped(state, keys, values, queries, rates, positions, chunk)
+            torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(updated, final, rtol=1e-5, atol=1e-6)
+
     def test_batched_delta_scan_matches_ordered_blocks_and_gradients(self):
         rng = torch.Generator().manual_seed(42)
         for steps in (1, 8, 40, 47):

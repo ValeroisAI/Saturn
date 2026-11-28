@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
-from .associative import delta_read_packed, delta_scan
+from .associative import delta_read_grouped, delta_read_packed, delta_scan
 from .kv_cache import AttentionCache, LayerKV
 
 
@@ -277,8 +277,12 @@ class TokenMemoryMixer(nn.Module):
                 return queries @ memory, memory
             if rates.size(0) == 1 and rates.size(1) >= self.chunk:
                 positions = rates[0].nonzero().flatten()
-                if positions.numel() <= min(self.chunk, rates.size(1) // 2):
+                active, steps = positions.numel(), rates.size(1)
+                if active <= min(self.chunk, steps // 2):
                     return delta_read_packed(memory, keys, values, queries, rates, positions)
+                # Dense BLAS wins at higher write densities on the CPU.
+                if active <= 3 * steps // 8:
+                    return delta_read_grouped(memory, keys, values, queries, rates, positions, self.chunk)
         return delta_scan(memory, keys, values, queries, rates, self.chunk)
 
 
