@@ -14,6 +14,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
+from .checkpoint import save_checkpoint
 from .model import CausalLM, ModelConfig
 from .token_episode import make_token_episode, token_vocab_size
 
@@ -171,7 +172,7 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
     minimum = 3 * sum(spec) - 1
     batch = make_batch(None, minimum, 1, rng, device, spec, hide_query_answers=True)
     prefix = 3 * (spec[0] + spec[1])
-    _, state = model.stream(batch.tokens[:, :prefix])
+    _, state = model.stream(batch.tokens[:, :prefix], last_only=True)
     state_bytes = state.tensor_bytes
     _sync(device)
     start = time.perf_counter()
@@ -183,7 +184,7 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
         if args.stream_key_noise:
             filler, selected = _with_key_noise(filler, args.stream_key_noise, distractor_rng)
             key_distractors += selected.sum().item()
-        _, state = model.stream(filler.to(device), state)
+        _, state = model.stream(filler.to(device), state, last_only=True)
     outputs, state = model.stream(batch.tokens[:, prefix:], state)
     _sync(device)
     elapsed = time.perf_counter() - start
@@ -244,6 +245,11 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
     training_peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
     metrics = [evaluate(model, eval_corpus, length, args, seed + 2, device)
                for length in args.eval_lengths]
+    checkpoint = None
+    if args.checkpoint_dir is not None:
+        checkpoint = args.checkpoint_dir / f"{architecture}-seed{seed}.pt"
+        with checkpoint.open("xb") as target:
+            save_checkpoint(model, target)
     return {
         "architecture": architecture,
         "seed": seed,
@@ -252,6 +258,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
         "train_tokens_per_second": (args.steps - args.warmup) * args.batch_size * args.length / elapsed,
         "timed_seconds": elapsed,
         "cuda_peak_allocated_bytes": training_peak,
+        "checkpoint": checkpoint,
         "initial_eval": baseline,
         "eval": metrics,
         "stream_eval": [
@@ -266,6 +273,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--text", type=Path, help="Normalize CRLF and hold out the final 10%% of bytes")
     parser.add_argument("--eval-text", type=Path, help="Use this separate validation split with --text")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Save each trained model to a new checkpoint")
     parser.add_argument("--architectures", nargs="+", choices=("attention", "reflex", "delta", "memory_attention"),
                         default=["attention", "reflex"])
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
@@ -389,6 +397,18 @@ def main() -> None:
         )
     except ValueError as error:
         parser.error(str(error))
+
+    if args.checkpoint_dir is not None:
+        targets = [
+            args.checkpoint_dir / f"{architecture}-seed{seed}.pt"
+            for seed in args.seeds for architecture in args.architectures
+        ]
+        if len(set(targets)) != len(targets) or any(target.exists() for target in targets):
+            parser.error("each checkpoint needs a distinct new path")
+        try:
+            args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            parser.error(str(error))
 
     results = [
         train_one(architecture, seed, (train_corpus, eval_corpus), config, args, device)

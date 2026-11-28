@@ -188,8 +188,38 @@ Each model saw 1,024,000 training bytes per seed at context 256, with three seed
 
 The full-attention model with shared memory features had the lowest validation loss and trained faster than delta in this budget. Sparse and sigmoid delta had the same median loss at length 1,024 to three decimals. The first-layer sparse gate remained active at 46–98% of validation positions across the three seeds. Real text shows much denser writes than the controlled recall task.
 
+## Cached attention versus fixed-state generation
+
+Training can save model-only checkpoints with `--checkpoint-dir`. The benchmark can load them with `--checkpoint` and use the same held-out byte prompt for each model. Both attention variants reserve a KV cache once and append new keys and values in that buffer. The tests compare cached logits with full forward, including multi-token appends and retries after an interrupted layer.
+
+```sh
+python -m saturn.train --text train.txt --eval-text validation.txt --length 256 --eval-lengths 256 1024 --seeds 7 --steps 500 --architectures attention memory_attention delta --write-gate sparse --checkpoint-dir models
+python -m saturn.model_benchmark --checkpoint models/memory_attention-seed7.pt --input-text validation.txt --lengths 512 4096 16384 32768
+python -m saturn.model_benchmark --checkpoint models/delta-seed7.pt --input-text validation.txt --lengths 512 4096 16384 32768
+```
+
+The two-layer models were trained on the WikiText-2 splits above. The CPU benchmark uses FP32, batch one, one PyTorch thread, and the same validation prefix at each length. It times 128 greedy steps after prefill. Cached attention prefills in one SDPA call and Saturn streams in 512-token chunks. The table takes the median of three runs with all prefill logits returned.
+
+| Total tokens | Model | Prefill tokens/s | Decode median | Persistent state |
+| ---: | --- | ---: | ---: | ---: |
+| 512 | RoPE attention | 94K | 374 µs | 512 KiB |
+| 512 | Shared-feature attention | 128K | 483 µs | 522 KiB |
+| 512 | Delta | 123K | 443 µs | 9.5 KiB |
+| 4,096 | Shared-feature attention | 55K | 561 µs | 4.06 MiB |
+| 4,096 | Delta | 135K | 440 µs | 9.5 KiB |
+| 32,768 | RoPE attention | 4.9K | 1,364 µs | 32 MiB |
+| 32,768 | Shared-feature attention | 9.3K | 1,317 µs | 32.50 MiB |
+| 32,768 | Shared-feature attention, compact values | 9.4K | 1,361 µs | 20.25 MiB |
+| 32,768 | Delta | 138K | 445 µs | 9.5 KiB |
+
+`--compact-values` omits the padding used to align key and value widths for SDPA from persistent storage. It saves memory and can select a slower decode backend. Cache size includes the 128 reserved generation positions and local history. It excludes weights, prompt tokens, and transient tensors.
+
+The trained delta model also processed a validation-text prefix up to **1,000,000 total tokens** at **139K prefill tokens/s**, with **446 µs** median greedy latency and **9.5 KiB** state. This run measures execution. The long synthetic recall tests provide the distance-specific quality evidence.
+
+Both cache paths accept `last_only=True` to project just the final token when a caller wants to generate. The CLI exposes it as `--last-logit-only`. With an 8,192-token vocabulary and a one-layer model, this reduced 4,032-token prefill from **50.8 ms to 14.2 ms** in five CPU trials. The final logits and subsequent decoding match the full projection within floating-point tolerance.
+
 ## Next experiment
 
-Measure the recall and language modeling trade-off under a larger training budget and more varied prompts. Compare streaming prefill and decode with a cached full-attention implementation under the same precision and batch settings. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Measure where text training spends time in the delta scan, then compare shape and chunk choices at matched compute. Evaluate the best candidates on more held-out text and long recall probes with a larger working set. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

@@ -1,14 +1,18 @@
-"""Measure batch-one recurrent model prefill and greedy decoding on streamed tokens."""
+"""Measure batch-one prefill and greedy decoding on fixed-state and cached models."""
 
 import argparse
 import json
 import math
+import pickle
 import statistics
 import time
+from dataclasses import asdict
+from pathlib import Path
 
 import torch
 
 from . import MAX_CONTEXT
+from .checkpoint import load_checkpoint
 from .model import CausalLM, ModelConfig
 
 
@@ -18,26 +22,38 @@ def _sync(device: torch.device) -> None:
 
 
 @torch.inference_mode()
-def measure(model: CausalLM, length: int, chunk: int, decode_steps: int, seed: int) -> dict:
+def measure(
+    model: CausalLM, length: int, chunk: int | None, decode_steps: int, seed: int,
+    prompt: torch.Tensor | None = None, *, compact_values: bool = False, last_only: bool = False,
+) -> dict:
     device = model.embedding.weight.device
-    rng = torch.Generator(device=device).manual_seed(seed)
     prefix = length - decode_steps
     config = model.config
-    warmup = torch.randint(config.vocab_size, (1, min(chunk, prefix)), device=device, generator=rng)
-    warmup_logits, warmup_state = model.stream(warmup)
-    model.stream(warmup_logits[:, -1:].argmax(dim=-1), warmup_state)
-    del warmup_logits, warmup_state, warmup
-    rng.manual_seed(seed)
+    cached = model.architecture in ("attention", "memory_attention")
+    chunk = chunk if chunk is not None else (prefix if cached else 512)
+    if prompt is None:
+        rng = torch.Generator().manual_seed(seed)
+        prompt = torch.randint(config.vocab_size, (1, prefix), generator=rng)
+    prompt = prompt[:, :prefix].to(device)
+
+    def advance(tokens, state):
+        if cached:
+            return model.stream_cached(tokens, state, last_only=last_only), state
+        return model.stream(tokens, state, last_only=last_only)
+
+    warmup = prompt[:, :min(chunk, prefix, 512)]
+    warmup_state = model.start_cache(warmup.size(1) + 1, compact_values=compact_values) if cached else None
+    warmup_logits, warmup_state = advance(warmup, warmup_state)
+    advance(warmup_logits[:, -1:].argmax(dim=-1), warmup_state)
+    del warmup_logits, warmup_state
     _sync(device)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    state = None
     start = time.perf_counter()
+    state = model.start_cache(length, compact_values=compact_values) if cached else None
     for position in range(0, prefix, chunk):
-        size = min(prefix - position, chunk)
-        tokens = torch.randint(config.vocab_size, (1, size), device=device, generator=rng)
-        logits, state = model.stream(tokens, state)
+        logits, state = advance(prompt[:, position:position + chunk], state)
     next_token = logits[:, -1:].argmax(dim=-1)
     del logits
     _sync(device)
@@ -47,7 +63,7 @@ def measure(model: CausalLM, length: int, chunk: int, decode_steps: int, seed: i
     step_times = []
     for _ in range(decode_steps):
         start = time.perf_counter_ns()
-        logits, state = model.stream(next_token, state)
+        logits, state = advance(next_token, state)
         next_token = logits.argmax(dim=-1)
         _sync(device)
         step_times.append((time.perf_counter_ns() - start) / 1000)
@@ -57,12 +73,14 @@ def measure(model: CausalLM, length: int, chunk: int, decode_steps: int, seed: i
     return {
         "total_tokens": state.position,
         "prefill_tokens": prefix,
+        "prefill_chunk": min(chunk, prefix),
         "prefill_seconds": prefill_elapsed,
         "prefill_tokens_per_second": prefix / prefill_elapsed,
         "decode_tokens": decode_steps,
         "decode_median_us": statistics.median(step_times),
         "decode_p95_us": sorted(step_times)[math.ceil(0.95 * decode_steps) - 1],
         "persistent_state_tensor_bytes": state.tensor_bytes,
+        "live_state_tensor_bytes": state.live_tensor_bytes if cached else state.tensor_bytes,
         "cuda_peak_allocated_bytes": (
             torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
         ),
@@ -71,47 +89,83 @@ def measure(model: CausalLM, length: int, chunk: int, decode_steps: int, seed: i
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lengths", type=int, nargs="+", default=[4096, 256000, MAX_CONTEXT])
-    parser.add_argument("--chunk", type=int, default=512)
+    parser.add_argument("--lengths", type=int, nargs="+")
+    parser.add_argument("--chunk", type=int, help="Prefill chunk size, defaults to 512 or one cached attention call")
     parser.add_argument("--decode-steps", type=int, default=128)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
-    parser.add_argument("--architecture", choices=("reflex", "delta"), default="reflex")
+    parser.add_argument("--architecture", choices=("reflex", "delta", "attention", "memory_attention"))
+    parser.add_argument("--checkpoint", type=Path, help="Use a matching trained model and its saved config")
+    parser.add_argument("--input-text", type=Path, help="Use the first bytes as a fixed prompt")
+    parser.add_argument("--compact-values", action="store_true", help="Omit SDPA value padding from the KV cache")
+    parser.add_argument("--last-logit-only", action="store_true",
+                        help="Only project the final token of each prefill chunk for generation")
     parser.add_argument("--address-width", type=int, default=64)
     parser.add_argument("--value-width", type=int, default=16)
     parser.add_argument("--scan-chunk", type=int, default=32)
-    parser.add_argument("--write-gate", choices=("sigmoid", "sparse"), default="sigmoid")
+    parser.add_argument("--write-gate", choices=("sigmoid", "sparse"))
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
-    if min(args.chunk, args.decode_steps, args.threads) < 1:
+    if min(args.decode_steps, args.threads) < 1 or (args.chunk is not None and args.chunk < 1):
         parser.error("chunk, decode-steps and threads must be positive")
-    if any(not args.decode_steps < length <= MAX_CONTEXT for length in args.lengths):
-        parser.error("lengths must exceed decode-steps and respect the model context limit")
-    if args.write_gate != "sigmoid" and args.architecture != "delta":
-        parser.error("the sparse write gate requires the delta architecture")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable")
-    try:
-        config = ModelConfig(
-            256, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
-            address_width=args.address_width, value_width=args.value_width, write_gate=args.write_gate,
-        )
-    except ValueError as error:
-        parser.error(str(error))
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
-    model = CausalLM(config, args.architecture).to(args.device).eval()
+    try:
+        if args.checkpoint:
+            model = load_checkpoint(args.checkpoint, args.device)
+            if args.architecture is not None and args.architecture != model.architecture:
+                parser.error("architecture does not match the checkpoint")
+            if args.write_gate is not None and args.write_gate != model.config.write_gate:
+                parser.error("write-gate does not match the checkpoint")
+        else:
+            architecture = args.architecture or "reflex"
+            gate = args.write_gate or "sigmoid"
+            if gate != "sigmoid" and architecture != "delta":
+                parser.error("the sparse write gate requires the delta architecture")
+            config = ModelConfig(
+                256, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
+                address_width=args.address_width, value_width=args.value_width, write_gate=gate,
+            )
+            model = CausalLM(config, architecture).to(args.device).eval()
+    except (OSError, ValueError, TypeError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
+        parser.error(str(error))
+    args.architecture, args.write_gate = model.architecture, model.config.write_gate
+    cached = model.architecture in ("attention", "memory_attention")
+    if args.compact_values and model.architecture != "memory_attention":
+        parser.error("compact-values requires memory_attention")
+    if args.lengths is None:
+        defaults = [512, 4096, 16384] if cached else [4096, 256000, MAX_CONTEXT]
+        args.lengths = [length for length in defaults if args.decode_steps < length <= model.config.max_context]
+    if not args.lengths or any(not args.decode_steps < length <= model.config.max_context
+                               for length in args.lengths):
+        parser.error("lengths must exceed decode-steps and respect the model context limit")
+    prompt = None
+    if args.input_text:
+        if model.config.vocab_size != 256:
+            parser.error("input-text requires a 256-token byte vocabulary")
+        try:
+            content = bytearray(args.input_text.read_bytes().replace(b"\r\n", b"\n"))
+        except OSError as error:
+            parser.error(str(error))
+        if len(content) < max(args.lengths) - args.decode_steps:
+            parser.error("input-text is shorter than the longest requested prefix")
+        prompt = torch.frombuffer(content, dtype=torch.uint8).long().unsqueeze(0)
     output = {
         "torch": str(torch.__version__),
         "config": vars(args),
+        "model_config": asdict(model.config),
+        "dtype": str(model.embedding.weight.dtype),
         "parameters": sum(parameter.numel() for parameter in model.parameters()),
-        "results": [measure(model, length, args.chunk, args.decode_steps, args.seed)
+        "results": [measure(model, length, args.chunk, args.decode_steps, args.seed, prompt,
+                            compact_values=args.compact_values, last_only=args.last_logit_only)
                     for length in args.lengths],
     }
-    print(json.dumps(output, indent=2))
+    print(json.dumps(output, indent=2, default=str))
 
 
 if __name__ == "__main__":

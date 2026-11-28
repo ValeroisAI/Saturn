@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from . import MAX_CONTEXT
 from .associative import delta_read_packed, delta_read_write
+from .kv_cache import AttentionCache, LayerKV
 
 
 @dataclass(frozen=True)
@@ -164,9 +165,10 @@ class TokenMemoryMixer(nn.Module):
         if attention:
             self.recency = nn.Parameter(torch.tensor(0.0))
 
-    def _history(self, x: Tensor, state: LayerState | None) -> Tensor:
+    def _history(self, x: Tensor, past: Tensor | None) -> Tensor:
         past_steps = max(2, self.local.kernel_size[0] - 1)
-        past = x.new_zeros(x.size(0), x.size(2), past_steps) if state is None else state.local
+        if past is None:
+            past = x.new_zeros(x.size(0), x.size(2), past_steps)
         return torch.cat((past.transpose(1, 2), x), dim=1)
 
     def _gate(self, current: Tensor, two_back: Tensor) -> Tensor:
@@ -183,10 +185,14 @@ class TokenMemoryMixer(nn.Module):
         steps = x.size(1)
         return self._rates(self._gate(x, self._history(x, None)[:, -(steps + 2):-2]))
 
-    def _attention(self, q: Tensor, k: Tensor, values: Tensor, gate: Tensor) -> Tensor:
+    def _attention_inputs(
+        self, q: Tensor, k: Tensor, values: Tensor, gate: Tensor, position: int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
         # Bound the learned position bias so unseen lengths do not drown out content scores.
         steps = k.size(1)
-        positions = (torch.arange(steps, dtype=k.dtype, device=k.device) / 256).tanh()
+        position_dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
+        positions = torch.arange(position, position + steps, device=k.device, dtype=position_dtype)
+        positions = (positions / 256).tanh().to(k.dtype)
         bias = (F.logsigmoid(gate) + self.recency * positions) / 12.0
         keys = torch.cat((k, bias.unsqueeze(-1)), dim=-1)
         queries = F.pad(q, (0, 1), value=1)
@@ -196,22 +202,33 @@ class TokenMemoryMixer(nn.Module):
             padding = (0, common_width - keys.size(-1))
             keys, queries = F.pad(keys, padding), F.pad(queries, padding)
         values = F.pad(values, (0, common_width - value_width))
-        reads = F.scaled_dot_product_attention(
-            queries.unsqueeze(1), keys.unsqueeze(1), values.unsqueeze(1), is_causal=True, scale=12.0,
-        )
-        return reads.squeeze(1)[..., :value_width]
+        return queries.unsqueeze(1), keys.unsqueeze(1), values.unsqueeze(1)
 
-    def forward(self, x: Tensor, state: LayerState | None) -> tuple[Tensor, LayerState | None]:
+    def _features(self, x: Tensor, past: Tensor | None) -> tuple[Tensor, ...]:
         steps = x.size(1)
-        history = self._history(x, state)
+        history = self._history(x, past)
         projected = F.normalize(self.address(history[:, -(steps + 1):]), dim=-1, eps=1e-6)
         keys, queries = projected[:, :-1], projected[:, 1:]
         payload = self.value(x)
         gate = self._gate(x, history[:, -(steps + 2):-2])
         local_steps = steps + self.local.kernel_size[0] - 1
         local = _local_mix(self.local, history[:, -local_steps:].transpose(1, 2), steps)
+        tail = history[:, -(history.size(1) - steps):].transpose(1, 2)
+        return keys, queries, payload, gate, local, tail
+
+    def forward_cached(self, x: Tensor, cache: LayerKV, position: int) -> tuple[Tensor, Tensor]:
+        keys, queries, values, gate, local, tail = self._features(x, cache.history)
+        q, k, v = self._attention_inputs(queries, keys, values, gate, position)
+        reads = cache.attend(q, k, v, position, scale=12.0, value_width=values.size(-1))
+        reads = reads.squeeze(1)[..., :values.size(-1)]
+        return local + self.output(reads), tail.clone(memory_format=torch.contiguous_format)
+
+    def forward(self, x: Tensor, state: LayerState | None) -> tuple[Tensor, LayerState | None]:
+        keys, queries, payload, gate, local, tail = self._features(x, None if state is None else state.local)
         if self.attention:
-            return local + self.output(self._attention(queries, keys, payload, gate)), None
+            q, k, v = self._attention_inputs(queries, keys, payload, gate, 0)
+            reads = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=12.0)
+            return local + self.output(reads.squeeze(1)[..., :payload.size(-1)]), None
 
         dtype = torch.float64 if payload.dtype == torch.float64 else torch.float32
         keys, queries, payload = keys.to(dtype), queries.to(dtype), payload.to(dtype)
@@ -220,9 +237,7 @@ class TokenMemoryMixer(nn.Module):
                   if state is None else state.memory)
         output, memory = self._update_memory(memory, keys, payload, queries, rates)
         output = local + self.output(output.to(local.dtype))
-        past_steps = history.size(1) - steps
-        tail = history[:, -past_steps:].transpose(1, 2).clone(memory_format=torch.contiguous_format)
-        return output, LayerState(memory, tail)
+        return output, LayerState(memory, tail.clone(memory_format=torch.contiguous_format))
 
     def _update_memory(
         self, memory: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor,
@@ -254,14 +269,24 @@ class AttentionMixer(nn.Module):
         freq = 10000 ** (-torch.arange(0, head_width, 2, dtype=torch.float32) / head_width)
         self.register_buffer("frequency", freq, persistent=False)
 
-    def forward(self, x: Tensor, state: None) -> tuple[Tensor, None]:
-        batch, steps, width = x.shape
+    def _project(self, x: Tensor, position: int) -> tuple[Tensor, Tensor, Tensor]:
+        batch, steps, _ = x.shape
         q, k, v = self.input(x).reshape(batch, steps, 3, self.heads, -1).unbind(dim=2)
-        angle = torch.arange(steps, device=x.device)[:, None] * self.frequency.float()
+        angle = torch.arange(position, position + steps, device=x.device)[:, None] * self.frequency.float()
         cos, sin = angle.cos(), angle.sin()
         q, k = (_rotate(t, cos, sin).transpose(1, 2) for t in (q, k))
-        mixed = F.scaled_dot_product_attention(q, k, v.transpose(1, 2), is_causal=True)
-        return self.output(mixed.transpose(1, 2).reshape(batch, steps, width)), None
+        return q, k, v.transpose(1, 2)
+
+    def _out(self, mixed: Tensor, x: Tensor) -> Tensor:
+        return self.output(mixed.transpose(1, 2).reshape_as(x))
+
+    def forward(self, x: Tensor, state: None) -> tuple[Tensor, None]:
+        q, k, v = self._project(x, 0)
+        return self._out(F.scaled_dot_product_attention(q, k, v, is_causal=True), x), None
+
+    def forward_cached(self, x: Tensor, cache: LayerKV, position: int) -> tuple[Tensor, None]:
+        q, k, v = self._project(x, position)
+        return self._out(cache.attend(q, k, v, position), x), None
 
 
 def _rotate(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
@@ -283,8 +308,15 @@ class Block(nn.Module):
 
     def forward(self, x: Tensor, state: LayerState | None) -> tuple[Tensor, LayerState | None]:
         mixed, next_state = self.mixer(self.mix_norm(x), state)
+        return self._residual(x, mixed), next_state
+
+    def forward_cached(self, x: Tensor, cache: LayerKV, position: int) -> tuple[Tensor, Tensor | None]:
+        mixed, history = self.mixer.forward_cached(self.mix_norm(x), cache, position)
+        return self._residual(x, mixed), history
+
+    def _residual(self, x: Tensor, mixed: Tensor) -> Tensor:
         x = x + mixed
-        return x + self.ff(self.ff_norm(x)), next_state
+        return x + self.ff(self.ff_norm(x))
 
 
 class CausalLM(nn.Module):
@@ -309,12 +341,55 @@ class CausalLM(nn.Module):
     def forward(self, tokens: Tensor) -> Tensor:
         return self._run(tokens, None)[0]
 
-    def stream(self, tokens: Tensor, state: StreamState | None = None) -> tuple[Tensor, StreamState]:
+    def stream(
+        self, tokens: Tensor, state: StreamState | None = None, *, last_only: bool = False,
+    ) -> tuple[Tensor, StreamState]:
         if self.architecture not in ("reflex", "delta"):
             raise ValueError("stream is available for the reflex and delta architectures")
-        return self._run(tokens, state)
+        return self._run(tokens, state, last_only=last_only)
 
-    def _run(self, tokens: Tensor, state: StreamState | None) -> tuple[Tensor, StreamState]:
+    def start_cache(self, capacity: int, *, compact_values: bool = False) -> AttentionCache:
+        if self.architecture not in ("attention", "memory_attention"):
+            raise ValueError("KV caching is available for attention architectures")
+        if not 1 <= capacity <= self.config.max_context:
+            raise ValueError(f"cache capacity must be within 1..{self.config.max_context:,}")
+        if compact_values and self.architecture != "memory_attention":
+            raise ValueError("compact values require the shared memory-feature attention model")
+        return AttentionCache(self, capacity, len(self.blocks), compact_values=compact_values)
+
+    @torch.inference_mode()
+    def stream_cached(self, tokens: Tensor, cache: AttentionCache, *, last_only: bool = False) -> Tensor:
+        """Append a chunk and return logits, reusing all previously projected keys and values."""
+        if cache._owner is not self:
+            raise ValueError("cache belongs to a different model")
+        if tokens.ndim != 2 or not tokens.size(0) or not tokens.size(1):
+            raise ValueError("tokens must be a nonempty [batch, time] tensor")
+        end = cache.position + tokens.size(1)
+        if end > cache.capacity:
+            raise ValueError(f"stream exceeds its {cache.capacity:,}-token cache capacity")
+        if cache._batch_size is not None and tokens.size(0) != cache._batch_size:
+            raise ValueError("cache batch size changed; start a new cache")
+        x = self.embedding(tokens)
+        histories = []
+        for block, layer in zip(self.blocks, cache._layers):
+            x, history = block.forward_cached(x, layer, cache.position)
+            histories.append(history)
+        logits = self._logits(x, last_only)
+        # Commit the local histories and cursor only after all layers succeed.
+        for layer, history in zip(cache._layers, histories):
+            layer.history = history
+        cache._position = end
+        cache._batch_size = tokens.size(0)
+        return logits
+
+    def _logits(self, x: Tensor, last_only: bool) -> Tensor:
+        if last_only:
+            x = x[:, -1:]
+        return F.linear(self.output_norm(x), self.embedding.weight)
+
+    def _run(
+        self, tokens: Tensor, state: StreamState | None, *, last_only: bool = False,
+    ) -> tuple[Tensor, StreamState]:
         if tokens.ndim != 2 or tokens.size(1) == 0:
             raise ValueError("tokens must be a nonempty [batch, time] tensor")
         position = state.position if state is not None else 0
@@ -330,5 +405,4 @@ class CausalLM(nn.Module):
             x, next_layer = block(x, previous)
             if next_layer is not None:
                 layers.append(next_layer)
-        logits = F.linear(self.output_norm(x), self.embedding.weight)
-        return logits, StreamState(end, tuple(layers))
+        return self._logits(x, last_only), StreamState(end, tuple(layers))

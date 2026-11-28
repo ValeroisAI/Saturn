@@ -109,6 +109,16 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(state.position, 65)
         torch.testing.assert_close(torch.cat(pieces, dim=1), model(self.tokens), rtol=1e-5, atol=1e-6)
 
+    @torch.inference_mode()
+    def test_recurrent_last_logit_matches_full_prefill(self):
+        for architecture in ("reflex", "delta"):
+            model = CausalLM(self.config, architecture).eval()
+            full, full_state = model.stream(self.tokens[:, :-1])
+            last, last_state = model.stream(self.tokens[:, :-1], last_only=True)
+            torch.testing.assert_close(last, full[:, -1:])
+            torch.testing.assert_close(model.stream(self.tokens[:, -1:], last_state)[0],
+                                       model.stream(self.tokens[:, -1:], full_state)[0])
+
     def test_sparse_gate_zero_write_fast_path_matches_dense_causal_math(self):
         config = ModelConfig(54, width=16, layers=1, heads=2, write_gate="sparse")
         model = CausalLM(config, "delta").eval()
