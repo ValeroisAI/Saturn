@@ -200,6 +200,23 @@ class TrainingDataTests(unittest.TestCase):
         torch.testing.assert_close(noisy.targets[:, noisy.answer_positions],
                                    original.targets[:, original.answer_positions])
 
+    def test_pair_noise_leaves_write_and_query_records_and_odd_filler_intact(self):
+        def batch(probability):
+            rng = torch.Generator().manual_seed(7)
+            return make_batch(None, 64, 2, rng, torch.device("cpu"), (8, 2, 6), pair_noise=probability)
+        original, noisy = batch(0), batch(1)
+        start = int(original.write_positions[-1]) + 1
+        stop = int(original.answer_positions[0]) - 1
+        paired_end = stop - 1
+        self.assertTrue((noisy.tokens[:, start:paired_end:2] < 64).all())
+        values = noisy.tokens[:, start + 1:paired_end:2]
+        self.assertTrue(((values >= 64) & (values < 80)).all())
+        torch.testing.assert_close(noisy.tokens[:, :start], original.tokens[:, :start])
+        torch.testing.assert_close(noisy.tokens[:, paired_end:], original.tokens[:, paired_end:])
+        torch.testing.assert_close(noisy.targets[:, :-1], noisy.tokens[:, 1:])
+        torch.testing.assert_close(noisy.targets[:, noisy.answer_positions],
+                                   original.targets[:, original.answer_positions])
+
     def test_stream_recall_scores_match_the_complete_sequence(self):
         torch.manual_seed(42)
         device = torch.device("cpu")
@@ -209,7 +226,7 @@ class TrainingDataTests(unittest.TestCase):
         batch = make_batch(None, length, 1, torch.Generator().manual_seed(7), device, spec, True)
         with torch.inference_mode():
             predicted = model(batch.tokens)[:, batch.answer_positions].argmax(-1)
-        args = SimpleNamespace(eval_episode=spec, stream_key_noise=0)
+        args = SimpleNamespace(eval_episode=spec, stream_key_noise=0, stream_pair_noise=0)
         result = evaluate_stream(model, length, args, 7, device)
         total = result["recall"]["earlier"]["correct"] + result["recall"]["later"]["correct"]
         self.assertEqual(total, predicted.eq(batch.targets[:, batch.answer_positions]).sum().item())
@@ -217,3 +234,7 @@ class TrainingDataTests(unittest.TestCase):
         args.stream_key_noise = 1
         noisy = evaluate_stream(model, length + 19, args, 7, device)
         self.assertEqual(noisy["key_distractors"], 19)
+        args.stream_key_noise, args.stream_pair_noise = 0, 1
+        paired = evaluate_stream(model, length + 19, args, 7, device)
+        self.assertEqual(paired["pair_distractors"], 9)
+        self.assertEqual(paired["key_distractors"], 0)

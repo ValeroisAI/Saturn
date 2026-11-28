@@ -31,8 +31,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-batches", type=int, default=8)
     parser.add_argument("--key-noise", type=float, default=0.0,
                         help="Fraction of the context gap replaced by standalone keys")
+    parser.add_argument("--pair-noise", type=float, default=0.0,
+                        help="Probability of an unmarked key/value pair per context gap pair slot")
     parser.add_argument("--stream-lengths", type=int, nargs="+", default=[])
     parser.add_argument("--stream-key-noise", type=float, default=0.0)
+    parser.add_argument("--stream-pair-noise", type=float, default=0.0,
+                        help="Probability of an unmarked key/value pair per streaming gap pair slot")
     parser.add_argument("--stream-eval-repeats", type=int, default=1)
     parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--threads", type=int, default=1)
@@ -47,11 +51,15 @@ def _specs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[tu
         parser.error("queries must be positive")
     if not math.isfinite(args.rewrites_per_key) or args.rewrites_per_key < 0:
         parser.error("rewrites-per-key must be finite and nonnegative")
-    for name in ("key_noise", "stream_key_noise"):
+    for name in ("key_noise", "pair_noise", "stream_key_noise", "stream_pair_noise"):
         if not 0 <= getattr(args, name) <= 1:
             parser.error(f"{name.replace('_', '-')} must be within 0..1")
     if args.stream_key_noise and not args.stream_lengths:
         parser.error("stream-key-noise requires stream-lengths")
+    if args.stream_pair_noise and not args.stream_lengths:
+        parser.error("stream-pair-noise requires stream-lengths")
+    if (args.key_noise and args.pair_noise) or (args.stream_key_noise and args.stream_pair_noise):
+        parser.error("choose standalone keys or key/value pairs for each gap")
     if args.stream_eval_repeats != 1 and not args.stream_lengths:
         parser.error("stream-eval-repeats requires stream-lengths")
     if len(set(args.checkpoints)) != len(args.checkpoints):
@@ -102,18 +110,20 @@ def run(args: argparse.Namespace, specs: list[tuple[int, int, int]]) -> dict:
             eval_args = Namespace(
                 eval_episode=spec, eval_batches=args.eval_batches, eval_batch_size=args.eval_batch_size,
                 hide_query_answers=True, recall_key_noise=args.key_noise,
-                stream_key_noise=args.stream_key_noise,
+                recall_pair_noise=args.pair_noise, stream_key_noise=args.stream_key_noise,
+                stream_pair_noise=args.stream_pair_noise,
             )
             base = {"bindings": bindings, "rewrites": rewrites, "queries": queries}
             for length in args.lengths:
                 results.append({**base, "mode": "context", "key_noise": args.key_noise,
+                                "pair_noise": args.pair_noise,
                                 **evaluate(model, None, length, eval_args, args.seed + 2, device)})
             if streams:
                 for length in args.stream_lengths:
                     for repeat in range(args.stream_eval_repeats):
                         seed = args.seed + 3 + 1009 * repeat
                         results.append({**base, "mode": "stream", "repeat": repeat,
-                                        "key_noise": args.stream_key_noise,
+                                        "key_noise": args.stream_key_noise, "pair_noise": args.stream_pair_noise,
                                         **evaluate_stream(model, length, eval_args, seed, device)})
         checkpoints.append({
             "path": str(path),

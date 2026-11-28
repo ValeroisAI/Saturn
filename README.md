@@ -294,8 +294,32 @@ In the noisy million-token test, weight 20 raised recall from **29/36 to 36/36**
 
 On WikiText-2, the two-layer byte models reached **2.7906** and **2.7914 bits/byte** at validation length 2,048, for weights 0 and 20 respectively. Median training throughput was **100K** and **97K bytes/s**. Median overlap dropped from **0.33758 to 0.01205** on this corpus and validation loss was similar across the three-seed results.
 
+## Larger working sets and unmarked key/value pairs
+
+The larger-working-set run doubles each training episode from 24 to 48 initial keys, from 12 to 24 rewrites, and from 12 to 24 queries. It uses 384-token sequences and batch four. The 24-key run uses 192-token sequences and batch eight. Both use 600 updates, each with 1,536 tokens, 288 writes, and 96 query targets. All models use a 128×8 address/value shape. The full-attention comparison uses the same token feature widths and training episodes as the 48-key delta run.
+
+| Model training | Accuracy at 16 keys | At 32 keys | At 48 keys | At 64 keys |
+| --- | ---: | ---: | ---: | ---: |
+| Delta, 24 keys, weight 20 | 2,302 | 2,294 | 2,230 | 2,118 |
+| Delta, 48 keys, weight 0 | 2,304 | 2,298 | 2,273 | 2,202 |
+| Delta, 48 keys, weight 20 | 2,304 | 2,302 | 2,286 | 2,263 |
+| Shared-feature attention, 48 keys | 2,131 | 2,157 | 2,199 | 2,196 |
+
+Counts are correct answers out of 2,304 on paired held-out 2,048-token episodes. At 64 keys, the 48-key delta model with separation answered **959/996** questions about earlier bindings. Attention answered **996/996**. CPU training medians were **143K tokens/s** for delta with separation and **156K** for shared-feature attention.
+
+At one million tokens with standalone key distractors, delta trained with separation scored **34/36** after 24-key training and **36/36** after 48-key training. Replacing slots with unmarked adjacent key/value pairs produced **1/36** and **0/36**. This stress test used 7,788 decoy pairs per stream in the paired trials. A pair replaces two consecutive filler tokens and carries no write marker. The ground-truth bindings, query targets, and context length are held fixed.
+
+Training on unmarked pairs in 12.5% of gap pair slots raised 64-key recall in the paired million-token test from **0/72 to 62/72**. Clean 2,048-token recall was **2,254/2,304**. The trained gap pairs carried random key and value IDs, and the language-model targets stayed aligned with the new inputs.
+
+On a separate gate diagnostic with 530 decoy values, the clean-trained models assigned positive rates to every decoy value. The pair-trained models assigned positive rates to 1.7–11.9% of these positions, with mean rates from 0.0011 to 0.0035. A development sweep at 262,144 tokens selected an experimental 0.05 inference cutoff and gave **65/72** on the million-token test with 1.56% pair slots replaced. At 12.5% replacement, both the cutoff and the regular decoder scored **7/72**.
+
+```sh
+python -m saturn.train --architectures delta --write-gate sparse --write-gate-bias -1 --address-separation-weight 20 --address-width 128 --value-width 8 --recall-bindings 48 --recall-rewrites 24 --recall-queries 24 --hide-query-answers --recall-pair-noise 0.125 --length 384 --eval-lengths 384 512 --layers 1 --batch-size 4 --eval-batch-size 8 --eval-batches 8 --steps 600 --query-loss-weight 0.9 --checkpoint-dir pair-models
+python -m saturn.eval_recall --checkpoints pair-models/delta-seed7.pt pair-models/delta-seed19.pt pair-models/delta-seed42.pt --bindings 64 --lengths 2048 --queries 12 --rewrites-per-key 0.5 --pair-noise 0.015625 --stream-lengths 1000000 --stream-pair-noise 0.015625 --stream-eval-repeats 2
+```
+
 ## Next experiment
 
-Train on larger working sets while holding bytes, write events, and query targets per update fixed. Measure whether this closes the remaining recall gap on paired held-out episodes, then assess results on prompts with more diverse distractors. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Make the write decision depend on both content and a separate context gate. Compare it with the additive gate on dense unmarked pairs and real text, with the same state and training budgets. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

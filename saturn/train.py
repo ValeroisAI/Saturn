@@ -15,6 +15,7 @@ from torch.nn import functional as F
 
 from . import MAX_CONTEXT
 from .checkpoint import save_checkpoint
+from .distractors import inject_key_value_pairs
 from .model import CausalLM, ModelConfig
 from .token_episode import make_token_episode, token_vocab_size
 
@@ -77,13 +78,16 @@ def make_batch(
     corpus: Tensor | None, length: int, batch_size: int, rng: torch.Generator, device: torch.device,
     episode_spec: tuple[int, int, int] | None = None, hide_query_answers: bool = False,
     key_noise: float = 0.0, noise_rng: torch.Generator | None = None,
+    pair_noise: float = 0.0,
 ) -> Batch:
     if episode_spec is not None:
         episode = make_token_episode(length, batch_size, *episode_spec, rng)
         tokens, targets = episode.tokens, episode.targets
-        if key_noise:
+        if key_noise or pair_noise:
             start, stop = episode.write_positions[-1].item() + 1, episode.answer_positions[0].item() - 1
-            noisy, _ = _with_key_noise(tokens[:, start:stop], key_noise, rng if noise_rng is None else noise_rng)
+            inject = inject_key_value_pairs if pair_noise else _with_key_noise
+            noisy, _ = inject(tokens[:, start:stop], pair_noise or key_noise,
+                              rng if noise_rng is None else noise_rng)
             tokens, targets = tokens.clone(), targets.clone()
             tokens[:, start:stop] = noisy
             targets[:, start - 1:stop - 1] = noisy
@@ -137,7 +141,8 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
     gate_activity = {}
     for _ in range(args.eval_batches):
         batch = make_batch(corpus, length, args.eval_batch_size, rng, device,
-                           args.eval_episode, args.hide_query_answers, args.recall_key_noise, noise_rng)
+                           args.eval_episode, args.hide_query_answers, args.recall_key_noise, noise_rng,
+                           pair_noise=args.recall_pair_noise)
         logits = model(batch.tokens)
         token_loss.append(F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten()).item())
         if batch.answer_positions is not None:
@@ -195,12 +200,16 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
     start = time.perf_counter()
     filler_length = length - minimum
     key_distractors = 0
+    pair_distractors = 0
     for offset in range(0, filler_length, 512):
         steps = min(512, filler_length - offset)
         filler = token_vocab_size() - 4 + torch.randint(4, (1, steps), generator=rng)
         if args.stream_key_noise:
             filler, selected = _with_key_noise(filler, args.stream_key_noise, distractor_rng)
             key_distractors += selected.sum().item()
+        elif args.stream_pair_noise:
+            filler, selected = inject_key_value_pairs(filler, args.stream_pair_noise, distractor_rng)
+            pair_distractors += selected.sum().item()
         _, state = model.stream(filler.to(device), state, last_only=True)
     outputs, state = model.stream(batch.tokens[:, prefix:], state)
     _sync(device)
@@ -218,6 +227,7 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
         "episode_seed": seed,
         "filler_tokens": filler_length,
         "key_distractors": key_distractors,
+        "pair_distractors": pair_distractors,
         "state_tensor_bytes": state_bytes,
         "filler_and_query_seconds": elapsed,
         "recall": {
@@ -248,7 +258,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
             _sync(device)
             start = time.perf_counter()
         batch = make_batch(train_corpus, args.length, args.batch_size, rng, device,
-                           args.train_episode, args.hide_query_answers, args.recall_key_noise, noise_rng)
+                           args.train_episode, args.hide_query_answers, args.recall_key_noise, noise_rng,
+                           pair_noise=args.recall_pair_noise)
         optimizer.zero_grad(set_to_none=True)
         logits = model(batch.tokens)
         loss = F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten())
@@ -331,12 +342,16 @@ def main() -> None:
                         help="Remove earlier query answers from the model input")
     parser.add_argument("--recall-key-noise", type=float, default=0.0,
                         help="Fraction of training and short-evaluation gap replaced by standalone keys")
+    parser.add_argument("--recall-pair-noise", type=float, default=0.0,
+                        help="Probability of an unmarked key/value pair per training gap pair slot")
     parser.add_argument("--stream-eval-lengths", type=int, nargs="+", default=[],
                         help="Evaluate long distance recall incrementally on fixed-state models")
     parser.add_argument("--stream-eval-repeats", type=int, default=1,
                         help="Independent held-out episodes per training seed and stream length")
     parser.add_argument("--stream-key-noise", type=float, default=0.0,
                         help="Fraction of streaming filler replaced by individual key tokens")
+    parser.add_argument("--stream-pair-noise", type=float, default=0.0,
+                        help="Probability of an unmarked key/value pair per streaming gap pair slot")
     parser.add_argument("--query-loss-weight", type=float, default=0.5)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--lr", type=float, default=0.003)
@@ -393,6 +408,12 @@ def main() -> None:
         parser.error("stream-key-noise must be within 0..1 and requires stream eval")
     if not 0 <= args.recall_key_noise <= 1 or (args.recall_key_noise and args.train_episode is None):
         parser.error("recall-key-noise must be within 0..1 and requires recall-bindings")
+    if not 0 <= args.recall_pair_noise <= 1 or (args.recall_pair_noise and args.train_episode is None):
+        parser.error("recall-pair-noise must be within 0..1 and requires recall-bindings")
+    if not 0 <= args.stream_pair_noise <= 1 or (args.stream_pair_noise and not args.stream_eval_lengths):
+        parser.error("stream-pair-noise must be within 0..1 and requires stream eval")
+    if (args.recall_key_noise and args.recall_pair_noise) or (args.stream_key_noise and args.stream_pair_noise):
+        parser.error("choose standalone keys or key/value pairs for each gap")
 
     torch.set_num_threads(args.threads)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu")
