@@ -126,13 +126,25 @@ def _address_overlap(model: CausalLM) -> Tensor:
     return mean_squared_address_overlap(addresses)
 
 
+def _gap_bounds(length: int, episode: tuple[int, int, int]) -> tuple[int, int]:
+    bindings, rewrites, queries = episode
+    return 3 * (bindings + rewrites), length - (3 * queries - 1)
+
+
+def gap_write_rate(model: CausalLM, tokens: Tensor, episode: tuple[int, int, int]) -> Tensor:
+    """Average first-layer write rates on structured distractor tokens."""
+    start, end = _gap_bounds(tokens.size(1), episode)
+    block = model.blocks[0]
+    # The gate looks two tokens back, including at the start of the gap.
+    local = block.mix_norm(model.embedding(tokens[:, start - 2:end]))
+    return block.mixer.write_probabilities(local)[:, 2:].mean()
+
+
 def forward_with_memory_drift(
     model: CausalLM, tokens: Tensor, episode: tuple[int, int, int],
 ) -> tuple[Tensor, Tensor]:
     """Capture differentiable memory states on either side of the synthetic gap."""
-    bindings, rewrites, queries = episode
-    gap_start = 3 * (bindings + rewrites)
-    gap_end = tokens.size(1) - (3 * queries - 1)
+    gap_start, gap_end = _gap_bounds(tokens.size(1), episode)
     if gap_start == gap_end:
         logits = model(tokens)
         return logits, logits.new_zeros(())
@@ -304,6 +316,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
             loss = loss + args.address_separation_weight * _address_overlap(model)
         if args.memory_drift_weight:
             loss = loss + args.memory_drift_weight * drift
+        if args.gap_write_rate_weight:
+            loss = loss + args.gap_write_rate_weight * gap_write_rate(model, batch.tokens, args.train_episode)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -371,6 +385,8 @@ def main() -> None:
                         help="Penalize squared overlap between distinct first-layer token addresses in training")
     parser.add_argument("--memory-drift-weight", type=float,
                         help="Penalize memory changes across the synthetic gap (0 measures drift without a penalty)")
+    parser.add_argument("--gap-write-rate-weight", type=float, default=0.0,
+                        help="Penalize the mean first-layer write rate in the synthetic distractor gap")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
     parser.add_argument("--recall-rewrites", type=int, default=0)
     parser.add_argument("--recall-queries", type=int, default=8)
@@ -443,6 +459,14 @@ def main() -> None:
             parser.error("memory drift requires delta and recall-bindings")
         if args.length <= 3 * sum(args.train_episode) - 1:
             parser.error("memory drift requires a nonempty training gap")
+    if not math.isfinite(args.gap_write_rate_weight) or args.gap_write_rate_weight < 0:
+        parser.error("gap-write-rate-weight must be finite and nonnegative")
+    if args.gap_write_rate_weight:
+        if args.train_episode is None or any(architecture != "delta" for architecture in args.architectures):
+            parser.error("gap-write-rate-weight requires delta and recall-bindings")
+        start, end = _gap_bounds(args.length, args.train_episode)
+        if end <= start:
+            parser.error("gap-write-rate-weight requires a nonempty training gap")
     if args.stream_eval_lengths:
         if args.eval_episode is None or not args.hide_query_answers:
             parser.error("stream eval requires recall-bindings and hide-query-answers")

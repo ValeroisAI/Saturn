@@ -7,7 +7,8 @@ from torch.nn import functional as F
 from saturn.associative import delta_read_write
 from saturn.model import MAX_CONTEXT, CausalLM, ModelConfig, _scan
 from saturn.train import (
-    evaluate_stream, forward_with_memory_drift, make_batch, mean_squared_address_overlap, recall_batch, text_batch,
+    evaluate_stream, forward_with_memory_drift, gap_write_rate, make_batch,
+    mean_squared_address_overlap, recall_batch, text_batch,
 )
 
 
@@ -167,6 +168,23 @@ class ModelTests(unittest.TestCase):
 
 
 class TrainingDataTests(unittest.TestCase):
+    def test_gap_write_penalty_keeps_two_token_context(self):
+        torch.manual_seed(7)
+        model = CausalLM(ModelConfig(86, width=16, layers=1, heads=2), "delta").double()
+        episode = (4, 2, 3)
+        block = model.blocks[0]
+        for length in (27, 50):
+            batch = make_batch(None, length, 2, torch.Generator().manual_seed(19),
+                               torch.device("cpu"), episode, pair_noise=0.25)
+            x = block.mix_norm(model.embedding(batch.tokens))
+            expected = block.mixer.write_probabilities(x)[:, 18:length - 8].mean()
+            actual = gap_write_rate(model, batch.tokens, episode)
+            torch.testing.assert_close(actual, expected)
+            parameter = block.mixer.write_context.weight
+            grad, = torch.autograd.grad(actual, parameter)
+            reference, = torch.autograd.grad(expected, parameter)
+            torch.testing.assert_close(grad, reference)
+
     def test_memory_drift_matches_segmented_stream_and_gradients(self):
         torch.manual_seed(42)
         config = ModelConfig(86, width=16, layers=2, heads=2, write_gate="sparse",

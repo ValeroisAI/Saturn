@@ -373,8 +373,22 @@ Both implementations used the same 600-step CPU recipe, four threads and trainin
 
 Training throughput increased by 41%. Stream state remains 4,864 bytes. New training runs scored lower on both dense million-token checks. These results cover two held-out episodes per density.
 
+### Penalizing distractor writes
+
+In short diagnostic streams with 25% pair slots, individual gap tokens triggered first-layer write rates as high as 0.336. The optional `--gap-write-rate-weight` adds the mean first-layer write rate over the synthetic gap to the loss, with the two preceding tokens available to the gate. Explicit writes and query tokens are outside the penalty. Inference needs no gap boundaries or write labels.
+
+The three CPU seeds used the same recipe as the single-pass test with memory drift weight 0.3 and 12.5% pair slots in training. The holdout used 64 keys, 32 rewrites and 12 questions, with 25% pair slots in both the short and million-token tests.
+
+| Gap write weight | Median train tokens/s | Median relative drift at 512 tokens | Dense 2,048-token recall | Dense 1M-token recall |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 136,665 | 0.0005531 | 2,229/2,304 | 54/72 |
+| 0.3 | 129,607 | 0.0002963 | 2,254/2,304 | 57/72 |
+| 1 | 129,324 | 0.0000981 | 2,250/2,304 | 65/72 |
+
+At weight 1, median write rate on marked writes at 512 tokens was 0.791, compared with 0.776 for weight zero. The million-token result spans two shared episodes per trained checkpoint. The penalty stays off by default and is available for structured delta training on the synthetic grammar.
+
 ## Next experiment
 
-Evaluate the two sets of checkpoints on more paired million-token episodes to measure the size and consistency of the recall gap. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Measure whether repeated, high-write-rate distractor patterns still destabilize the trained memory. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
