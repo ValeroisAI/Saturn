@@ -1,9 +1,12 @@
 import unittest
+from types import SimpleNamespace
 
 import torch
+from torch.nn import functional as F
 
+from saturn.associative import delta_read_write
 from saturn.model import MAX_CONTEXT, CausalLM, ModelConfig, _scan
-from saturn.train import recall_batch, text_batch
+from saturn.train import evaluate_stream, make_batch, recall_batch, text_batch
 
 
 class ScanTests(unittest.TestCase):
@@ -36,6 +39,23 @@ class ScanTests(unittest.TestCase):
         _scan(decay, write, initial, chunk=32).sum().backward()
         self.assertTrue(all(torch.isfinite(tensor.grad).all() for tensor in (decay, write, initial)))
 
+    def test_delta_block_returns_every_causal_read(self):
+        rng = torch.Generator().manual_seed(19)
+        state = torch.randn(2, 5, 3, dtype=torch.float64, generator=rng)
+        keys = F.normalize(torch.randn(2, 11, 5, dtype=torch.float64, generator=rng), dim=-1)
+        queries = F.normalize(torch.randn(2, 11, 5, dtype=torch.float64, generator=rng), dim=-1)
+        values = torch.randn(2, 11, 3, dtype=torch.float64, generator=rng)
+        rates = torch.rand(2, 11, dtype=torch.float64, generator=rng)
+        actual_reads, actual_state = delta_read_write(state, keys, values, queries, rates)
+        reads = []
+        for index in range(keys.size(1)):
+            key = keys[:, index:index + 1]
+            error = values[:, index:index + 1] - key @ state
+            state = state + key.transpose(-1, -2) @ (rates[:, index, None, None] * error)
+            reads.append(queries[:, index:index + 1] @ state)
+        torch.testing.assert_close(actual_reads, torch.cat(reads, dim=1))
+        torch.testing.assert_close(actual_state, state)
+
 
 class ModelTests(unittest.TestCase):
     def setUp(self):
@@ -47,10 +67,11 @@ class ModelTests(unittest.TestCase):
     def test_both_mixers_are_causal(self):
         changed = self.tokens.clone()
         changed[:, 41:] = (changed[:, 41:] + 1) % 54
-        for architecture in ("reflex", "attention"):
+        for architecture in ("reflex", "attention", "delta", "memory_attention"):
             with self.subTest(architecture=architecture):
                 model = CausalLM(self.config, architecture).eval()
                 torch.testing.assert_close(model(self.tokens)[:, :41], model(changed)[:, :41])
+                torch.testing.assert_close(model(self.tokens)[:, :41], model(self.tokens[:, :41]))
 
     @torch.inference_mode()
     def test_stream_matches_prefix_and_preserves_only_compact_state(self):
@@ -73,6 +94,21 @@ class ModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ModelConfig(54, max_context=MAX_CONTEXT + 1)
 
+    @torch.inference_mode()
+    def test_delta_stream_matches_full_prefix_and_keeps_rectangular_storage(self):
+        model = CausalLM(self.config, "delta").eval()
+        pieces, state = [], None
+        for part in self.tokens.split([2, 5, 32, 1, 25], dim=1):
+            output, state = model.stream(part, state)
+            pieces.append(output)
+            for layer in state.layers:
+                self.assertEqual(layer.memory.shape, (2, 64, 16))
+                self.assertEqual(layer.local.shape, (2, 16, 3))
+                for tensor in (layer.memory, layer.local):
+                    self.assertEqual(tensor.untyped_storage().nbytes(), tensor.numel() * tensor.element_size())
+        self.assertEqual(state.position, 65)
+        torch.testing.assert_close(torch.cat(pieces, dim=1), model(self.tokens), rtol=1e-5, atol=1e-6)
+
 
 class TrainingDataTests(unittest.TestCase):
     def test_associative_queries_have_distinct_keys_and_correct_targets(self):
@@ -90,3 +126,30 @@ class TrainingDataTests(unittest.TestCase):
     def test_text_batch_predicts_next_byte(self):
         batch = text_batch(torch.arange(256), 64, 3, torch.Generator().manual_seed(7))
         torch.testing.assert_close(batch.targets, batch.tokens + 1)
+
+    def test_query_answers_can_be_excluded_from_inputs(self):
+        def batch(masked):
+            return make_batch(None, 64, 2, torch.Generator().manual_seed(7), torch.device("cpu"),
+                              (8, 2, 6), masked)
+        original, masked = batch(False), batch(True)
+        torch.testing.assert_close(original.targets, masked.targets)
+        differences = (original.tokens != masked.tokens).nonzero()[:, 1]
+        self.assertEqual(sorted(set(differences.tolist())), (original.answer_positions[:-1] + 1).tolist())
+
+    def test_stream_recall_scores_match_the_complete_sequence(self):
+        torch.manual_seed(42)
+        device = torch.device("cpu")
+        spec = (4, 2, 3)
+        length = 3 * sum(spec) - 1
+        model = CausalLM(ModelConfig(86, width=16, layers=1, heads=2, local_width=2), "delta").eval()
+        batch = make_batch(None, length, 1, torch.Generator().manual_seed(7), device, spec, True)
+        with torch.inference_mode():
+            predicted = model(batch.tokens)[:, batch.answer_positions].argmax(-1)
+        args = SimpleNamespace(eval_episode=spec, stream_key_noise=0)
+        result = evaluate_stream(model, length, args, 7, device)
+        total = result["recall"]["earlier"]["correct"] + result["recall"]["later"]["correct"]
+        self.assertEqual(total, predicted.eq(batch.targets[:, batch.answer_positions]).sum().item())
+        self.assertEqual(result["state_tensor_bytes"], (64 * 16 + 16 * 2) * 4)
+        args.stream_key_noise = 1
+        noisy = evaluate_stream(model, length + 19, args, 7, device)
+        self.assertEqual(noisy["key_distractors"], 19)

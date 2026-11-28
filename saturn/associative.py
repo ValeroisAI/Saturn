@@ -11,11 +11,28 @@ def delta_write(state: Tensor, keys: Tensor, values: Tensor, rates: Tensor) -> T
     For each unit key k, the sequential update is S += rate * k (value - kᵀS).
     The lower-triangular Gram matrix accounts for the writes within this block.
     """
+    return state + keys.transpose(-1, -2) @ _delta_corrections(state, keys, values, rates)
+
+
+def _delta_corrections(state: Tensor, keys: Tensor, values: Tensor, rates: Tensor) -> Tensor:
     residual = (values - keys @ state) * rates.unsqueeze(-1)
     if keys.size(-2) > 1:
         lower = (keys @ keys.transpose(-1, -2)).tril(-1) * rates.unsqueeze(-1)
         residual = torch.linalg.solve_triangular(lower, residual, upper=False, unitriangular=True)
-    return state + keys.transpose(-1, -2) @ residual
+    return residual
+
+
+def delta_read_write(
+    state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Return causal reads after each write and the final state of the block."""
+    if keys.size(-2) == 1:
+        state = delta_write(state, keys, values, rates)
+        return queries @ state, state
+    corrections = _delta_corrections(state, keys, values, rates)
+    transposed = keys.transpose(-1, -2)
+    influence = (queries @ transposed).tril()
+    return queries @ state + influence @ corrections, state + transposed @ corrections
 
 
 class AssociativeRecall(nn.Module):

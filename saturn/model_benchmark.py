@@ -78,6 +78,10 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--architecture", choices=("reflex", "delta"), default="reflex")
+    parser.add_argument("--address-width", type=int, default=64)
+    parser.add_argument("--value-width", type=int, default=16)
+    parser.add_argument("--scan-chunk", type=int, default=32)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
@@ -88,12 +92,15 @@ def main() -> None:
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable")
     try:
-        config = ModelConfig(256, args.width, args.layers, args.heads)
+        config = ModelConfig(
+            256, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
+            address_width=args.address_width, value_width=args.value_width,
+        )
     except ValueError as error:
         parser.error(str(error))
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
-    model = CausalLM(config, "reflex").to(args.device).eval()
+    model = CausalLM(config, args.architecture).to(args.device).eval()
     output = {
         "torch": str(torch.__version__),
         "config": vars(args),

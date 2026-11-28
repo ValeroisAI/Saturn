@@ -119,8 +119,35 @@ The million-event test writes initial anchors once and then rewrites only hot ke
 
 This workload tests recall over a million explicit events after short-episode training. End-to-end token prediction with the same memory remains an open experiment.
 
+## Learning when to write from tokens
+
+The delta decoder now predicts the next token from a token sequence. It builds a write address from the previous token and a query address from the current one through a shared learned projection. A separate gate looks at the current token and the token two positions back. It gets its learning signal from next-token prediction. The model also keeps the causal depthwise convolution for nearby tokens. The full-attention comparison uses the same address, value, gate, and convolution features and a bounded learned position bias.
+
+```sh
+python -m saturn.train --architectures memory_attention delta --recall-bindings 16 --recall-rewrites 8 --recall-queries 8 --hide-query-answers --length 128 --eval-lengths 128 512 2048 --stream-eval-lengths 256000 1000000 --layers 1 --batch-size 16 --eval-batches 8 --steps 600 --query-loss-weight 0.9
+python -m saturn.model_benchmark --architecture delta
+```
+
+The controlled token task serializes writes and queries, including visible marker tokens, into next-token examples. The earlier query answers can be replaced with a filler token so every prediction depends on the write prefix and prior inputs. The long-gap evaluation generates its filler incrementally in chunks of 512 and uses the trained streaming decoder. The filler vocabulary has four symbols. The experiment tests a fixed number of bindings across distance.
+
+We trained one-layer, width-64 models for 1,228,800 tokens per seed. They have 45,633 and 45,634 parameters. Each row contains 3,072 held-out queries from three seeds with 16 original bindings and eight rewrite events.
+
+| Context | Full attention correct | Delta correct |
+| ---: | ---: | ---: |
+| 128 | 2,906 | 3,057 |
+| 512 | 2,908 | 3,061 |
+| 2,048 | 2,863 | 3,058 |
+
+At 2,048 tokens, the delta gate averaged **0.747** at write-value tokens and **0.031** elsewhere. For rewritten keys, delta answered **1,232/1,236** versus **1,027/1,236** for attention. Attention's linear position bias extrapolated poorly in a pilot run. The table uses the stronger comparison with a bounded bias. On this CPU with four threads, median training throughput was **205K tokens/s for delta** and **244K for attention**.
+
+At 256,000 and 1,000,000 tokens the trained delta decoder answered **24/24** queries at each length across three single-stream trials with filler-only gaps. The model carried **4,864 bytes** of state. This includes its 4 KiB matrix and local token history. The long-gap results are limited to the synthetic grammar and four filler symbols.
+
+Replacing about 1.56% of gap tokens with standalone key IDs cut recall to **9/24 at 256,000** tokens and **2/24 at 1,000,000**. Those keys never occurred as part of write records. The model trained without them in the gap. Add `--stream-key-noise 0.015625` to repeat the harder evaluation.
+
+The separate two-layer execution benchmark stored **9.5 KiB** and processed about **142K prefill tokens/s** at the one-million-token limit on one CPU thread. A direct single-token delta update reduced the sampled greedy median from **410 µs to 394 µs**. The optimized block still matches the sequential update and produces the same logits across chunk boundaries within floating-point tolerance.
+
 ## Next experiment
 
-Combine the rectangular memory with the causal token mixer and learn the write gate from token context. Use a synthetic token task with a verified full-attention control, then compare full attention, Gated DeltaNet, and Saturn on held-out text at matched training budgets. Measure the prefill, decode, and memory costs of each change. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Train with unmarked distractor keys and test whether a gate with exact zero writes protects old bindings without hurting text prediction. Compare the token-gated delta model with full attention and the diagonal model on a larger held-out text corpus. Measure prefill and decode under the same precision and batch settings. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

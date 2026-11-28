@@ -8,6 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
+from .associative import delta_read_write
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,8 @@ class ModelConfig:
     local_width: int = 4
     scan_chunk: int = 32
     max_context: int = MAX_CONTEXT
+    address_width: int = 64
+    value_width: int = 16
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -29,6 +32,8 @@ class ModelConfig:
             raise ValueError("local_width must be at least two and scan_chunk within 1..32")
         if not 1 <= self.max_context <= MAX_CONTEXT:
             raise ValueError(f"max_context must be within 1..{MAX_CONTEXT}")
+        if min(self.address_width, self.value_width) < 1:
+            raise ValueError("address_width and value_width must be positive")
 
 
 @dataclass(frozen=True)
@@ -121,16 +126,99 @@ class ReflexMixer(nn.Module):
         else:
             memory, previous = state.memory, state.local
         sequence = torch.cat((previous, value_channels), dim=2)
-        if x.size(1) == 1 and x.device.type == "cpu" and sequence.dtype in (torch.float32, torch.float64):
-            # A single output is one dot product per channel, avoiding CPU conv dispatch.
-            local = ((sequence * self.local.weight[:, 0]).sum(dim=-1) + self.local.bias)[:, None]
-        else:
-            local = self.local(sequence).transpose(1, 2)
+        local = _local_mix(self.local, sequence, x.size(1))
         history = _scan(decay, write, memory, self.scan_chunk)
         mixed = local + history.to(local.dtype) * torch.sigmoid(read)
         # Independent backing storage keeps the stream state small between chunks.
         next_state = LayerState(history[:, -1].clone(), sequence[:, :, -saved_steps:].clone())
         return self.output(mixed), next_state
+
+
+def _local_mix(conv: nn.Conv1d, sequence: Tensor, steps: int) -> Tensor:
+    if steps == 1 and sequence.device.type == "cpu" and sequence.dtype in (torch.float32, torch.float64):
+        # A single output is one dot product per channel, avoiding CPU conv dispatch.
+        return ((sequence * conv.weight[:, 0]).sum(dim=-1) + conv.bias)[:, None]
+    return conv(sequence).transpose(1, 2)
+
+
+class TokenMemoryMixer(nn.Module):
+    """Share token-local address, value, and write-gate features across readers."""
+
+    def __init__(self, config: ModelConfig, *, attention: bool):
+        super().__init__()
+        self.attention = attention
+        self.chunk = config.scan_chunk
+        self.address = nn.Linear(config.width, config.address_width, bias=False)
+        self.value = nn.Linear(config.width, config.value_width, bias=False)
+        self.write_token = nn.Linear(config.width, 1)
+        self.write_context = nn.Linear(config.width, 1, bias=False)
+        nn.init.zeros_(self.write_token.weight)
+        nn.init.constant_(self.write_token.bias, -2.0)
+        nn.init.zeros_(self.write_context.weight)
+        self.local = nn.Conv1d(config.width, config.width, config.local_width, groups=config.width)
+        self.output = nn.Linear(config.value_width, config.width)
+        if attention:
+            self.recency = nn.Parameter(torch.tensor(0.0))
+
+    def _history(self, x: Tensor, state: LayerState | None) -> Tensor:
+        past_steps = max(2, self.local.kernel_size[0] - 1)
+        past = x.new_zeros(x.size(0), x.size(2), past_steps) if state is None else state.local
+        return torch.cat((past.transpose(1, 2), x), dim=1)
+
+    def _gate(self, current: Tensor, two_back: Tensor) -> Tensor:
+        return (self.write_token(current) + self.write_context(two_back)).squeeze(-1)
+
+    def write_probabilities(self, x: Tensor) -> Tensor:
+        """Inspect first-pass gates for a prefix, independently of supervision."""
+        steps = x.size(1)
+        return self._gate(x, self._history(x, None)[:, -(steps + 2):-2]).sigmoid()
+
+    def _attention(self, q: Tensor, k: Tensor, values: Tensor, gate: Tensor) -> Tensor:
+        # Bound the learned position bias so unseen lengths do not drown out content scores.
+        steps = k.size(1)
+        positions = (torch.arange(steps, dtype=k.dtype, device=k.device) / 256).tanh()
+        bias = (F.logsigmoid(gate) + self.recency * positions) / 12.0
+        keys = torch.cat((k, bias.unsqueeze(-1)), dim=-1)
+        queries = F.pad(q, (0, 1), value=1)
+        value_width = values.size(-1)
+        common_width = max(keys.size(-1), value_width)
+        if common_width > keys.size(-1):
+            padding = (0, common_width - keys.size(-1))
+            keys, queries = F.pad(keys, padding), F.pad(queries, padding)
+        values = F.pad(values, (0, common_width - value_width))
+        reads = F.scaled_dot_product_attention(
+            queries.unsqueeze(1), keys.unsqueeze(1), values.unsqueeze(1), is_causal=True, scale=12.0,
+        )
+        return reads.squeeze(1)[..., :value_width]
+
+    def forward(self, x: Tensor, state: LayerState | None) -> tuple[Tensor, LayerState | None]:
+        steps = x.size(1)
+        history = self._history(x, state)
+        projected = F.normalize(self.address(history[:, -(steps + 1):]), dim=-1, eps=1e-6)
+        keys, queries = projected[:, :-1], projected[:, 1:]
+        payload = self.value(x)
+        gate = self._gate(x, history[:, -(steps + 2):-2])
+        local_steps = steps + self.local.kernel_size[0] - 1
+        local = _local_mix(self.local, history[:, -local_steps:].transpose(1, 2), steps)
+        if self.attention:
+            return local + self.output(self._attention(queries, keys, payload, gate)), None
+
+        dtype = torch.float64 if payload.dtype == torch.float64 else torch.float32
+        keys, queries, payload = keys.to(dtype), queries.to(dtype), payload.to(dtype)
+        rates = gate.to(dtype).sigmoid()
+        memory = (keys.new_zeros(x.size(0), keys.size(-1), payload.size(-1))
+                  if state is None else state.memory)
+        reads = []
+        for offset in range(0, steps, self.chunk):
+            block = slice(offset, offset + self.chunk)
+            read, memory = delta_read_write(
+                memory, keys[:, block], payload[:, block], queries[:, block], rates[:, block],
+            )
+            reads.append(read)
+        output = local + self.output(torch.cat(reads, dim=1).to(local.dtype))
+        past_steps = history.size(1) - steps
+        tail = history[:, -past_steps:].transpose(1, 2).clone(memory_format=torch.contiguous_format)
+        return output, LayerState(memory, tail)
 
 
 class AttentionMixer(nn.Module):
@@ -181,7 +269,11 @@ class CausalLM(nn.Module):
 
     def __init__(self, config: ModelConfig, architecture: str):
         super().__init__()
-        mixers = {"reflex": ReflexMixer, "attention": AttentionMixer}
+        mixers = {
+            "reflex": ReflexMixer, "attention": AttentionMixer,
+            "delta": lambda config: TokenMemoryMixer(config, attention=False),
+            "memory_attention": lambda config: TokenMemoryMixer(config, attention=True),
+        }
         self.config = config
         self.architecture = architecture
         self.embedding = nn.Embedding(config.vocab_size, config.width)
@@ -195,8 +287,8 @@ class CausalLM(nn.Module):
         return self._run(tokens, None)[0]
 
     def stream(self, tokens: Tensor, state: StreamState | None = None) -> tuple[Tensor, StreamState]:
-        if self.architecture != "reflex":
-            raise ValueError("stream is available for the reflex architecture")
+        if self.architecture not in ("reflex", "delta"):
+            raise ValueError("stream is available for the reflex and delta architectures")
         return self._run(tokens, state)
 
     def _run(self, tokens: Tensor, state: StreamState | None) -> tuple[Tensor, StreamState]:

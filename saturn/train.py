@@ -15,6 +15,7 @@ from torch.nn import functional as F
 
 from . import MAX_CONTEXT
 from .model import CausalLM, ModelConfig
+from .token_episode import make_token_episode, token_vocab_size
 
 _KEYS = 32
 _VALUES = 16
@@ -30,12 +31,13 @@ class Batch:
     targets: Tensor
     answer_positions: Tensor | None = None
     earlier_writes: Tensor | None = None
+    rewritten: Tensor | None = None
+    write_positions: Tensor | None = None
 
     def to(self, device: torch.device) -> "Batch":
-        if self.answer_positions is None:
-            return Batch(self.tokens.to(device), self.targets.to(device))
-        return Batch(self.tokens.to(device), self.targets.to(device),
-                     self.answer_positions.to(device), self.earlier_writes.to(device))
+        fields = (self.tokens, self.targets, self.answer_positions, self.earlier_writes,
+                  self.rewritten, self.write_positions)
+        return Batch(*(tensor.to(device) if tensor is not None else None for tensor in fields))
 
 
 def recall_batch(length: int, batch_size: int, rng: torch.Generator) -> Batch:
@@ -66,7 +68,19 @@ def text_batch(corpus: Tensor, length: int, batch_size: int, rng: torch.Generato
 
 def make_batch(
     corpus: Tensor | None, length: int, batch_size: int, rng: torch.Generator, device: torch.device,
+    episode_spec: tuple[int, int, int] | None = None, hide_query_answers: bool = False,
 ) -> Batch:
+    if episode_spec is not None:
+        episode = make_token_episode(length, batch_size, *episode_spec, rng)
+        tokens = episode.tokens
+        if hide_query_answers:
+            tokens = tokens.clone()
+            previous_answers = episode.answer_positions + 1
+            tokens[:, previous_answers[previous_answers < length]] = token_vocab_size() - 1
+        return Batch(
+            tokens, episode.targets, episode.answer_positions, episode.is_older,
+            episode.rewritten, episode.write_positions,
+        ).to(device)
     if corpus is None:
         return recall_batch(length, batch_size, rng).to(device)
     return text_batch(corpus, length, batch_size, rng).to(device)
@@ -84,8 +98,13 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
     token_loss, answer_loss = [], []
     correct = {"earlier": 0, "later": 0}
     totals = {"earlier": 0, "later": 0}
+    if args.eval_episode is not None:
+        correct.update(original=0, rewritten=0)
+        totals.update(original=0, rewritten=0)
+    gates = {"write": [], "elsewhere": []}
     for _ in range(args.eval_batches):
-        batch = make_batch(corpus, length, args.batch_size, rng, device)
+        batch = make_batch(corpus, length, args.batch_size, rng, device,
+                           args.eval_episode, args.hide_query_answers)
         logits = model(batch.tokens)
         token_loss.append(F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten()).item())
         if batch.answer_positions is not None:
@@ -93,9 +112,19 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
             expected = batch.targets[:, batch.answer_positions]
             answer_loss.append(F.cross_entropy(answers.flatten(0, 1), expected.flatten()).item())
             matches = answers.argmax(dim=-1) == expected
-            for label, mask in (("earlier", batch.earlier_writes), ("later", ~batch.earlier_writes)):
+            groups = {"earlier": batch.earlier_writes, "later": ~batch.earlier_writes}
+            if batch.rewritten is not None:
+                groups.update(original=~batch.rewritten, rewritten=batch.rewritten)
+            for label, mask in groups.items():
                 correct[label] += (matches & mask).sum().item()
                 totals[label] += mask.sum().item()
+        if batch.write_positions is not None and model.architecture in ("delta", "memory_attention"):
+            block = model.blocks[0]
+            probs = block.mixer.write_probabilities(block.mix_norm(model.embedding(batch.tokens)))
+            selected = torch.zeros(length, dtype=torch.bool, device=device)
+            selected[batch.write_positions] = True
+            gates["write"].append(probs[:, selected].mean().item())
+            gates["elsewhere"].append(probs[:, ~selected].mean().item())
 
     loss = statistics.mean(token_loss)
     result = {"length": length, "loss": loss, "perplexity": math.exp(loss)}
@@ -104,7 +133,57 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
             answer_loss=statistics.mean(answer_loss),
             recall={label: {"correct": correct[label], "queries": totals[label]} for label in correct},
         )
+    if gates["write"]:
+        result["first_layer_gate"] = {label: statistics.mean(values) for label, values in gates.items()}
     return result
+
+
+@torch.inference_mode()
+def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch.device) -> dict:
+    """Test recall across an incrementally generated filler gap."""
+    rng = torch.Generator().manual_seed(seed)
+    distractor_rng = torch.Generator().manual_seed(seed ^ 0xCA51)
+    spec = args.eval_episode
+    minimum = 3 * sum(spec) - 1
+    batch = make_batch(None, minimum, 1, rng, device, spec, hide_query_answers=True)
+    prefix = 3 * (spec[0] + spec[1])
+    _, state = model.stream(batch.tokens[:, :prefix])
+    state_bytes = state.tensor_bytes
+    _sync(device)
+    start = time.perf_counter()
+    filler_length = length - minimum
+    key_distractors = 0
+    for offset in range(0, filler_length, 512):
+        steps = min(512, filler_length - offset)
+        filler = token_vocab_size() - 4 + torch.randint(4, (1, steps), generator=rng)
+        if args.stream_key_noise:
+            selected = torch.rand((1, steps), generator=distractor_rng) < args.stream_key_noise
+            keys = torch.randint(64, (1, steps), generator=distractor_rng)
+            filler = torch.where(selected, keys, filler)
+            key_distractors += selected.sum().item()
+        _, state = model.stream(filler.to(device), state)
+    outputs, state = model.stream(batch.tokens[:, prefix:], state)
+    _sync(device)
+    elapsed = time.perf_counter() - start
+    if state.position != length or state.tensor_bytes != state_bytes:
+        raise RuntimeError("stream context length or state size changed unexpectedly")
+    predicted = outputs[:, batch.answer_positions - prefix].argmax(-1)
+    matches = predicted.eq(batch.targets[:, batch.answer_positions])
+    groups = {
+        "earlier": batch.earlier_writes, "later": ~batch.earlier_writes,
+        "original": ~batch.rewritten, "rewritten": batch.rewritten,
+    }
+    return {
+        "length": length,
+        "filler_tokens": filler_length,
+        "key_distractors": key_distractors,
+        "state_tensor_bytes": state_bytes,
+        "filler_and_query_seconds": elapsed,
+        "recall": {
+            label: {"correct": (matches & mask).sum().item(), "queries": mask.sum().item()}
+            for label, mask in groups.items()
+        },
+    }
 
 
 def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args, device) -> dict:
@@ -123,7 +202,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
         if step == args.warmup:
             _sync(device)
             start = time.perf_counter()
-        batch = make_batch(train_corpus, args.length, args.batch_size, rng, device)
+        batch = make_batch(train_corpus, args.length, args.batch_size, rng, device,
+                           args.train_episode, args.hide_query_answers)
         optimizer.zero_grad(set_to_none=True)
         logits = model(batch.tokens)
         loss = F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten())
@@ -131,7 +211,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
             answer_logits = logits[:, batch.answer_positions]
             answer_targets = batch.targets[:, batch.answer_positions]
             query_loss = F.cross_entropy(answer_logits.flatten(0, 1), answer_targets.flatten())
-            loss = (loss + query_loss) / 2
+            loss = (1 - args.query_loss_weight) * loss + args.query_loss_weight * query_loss
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -150,13 +230,17 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
         "cuda_peak_allocated_bytes": training_peak,
         "initial_eval": baseline,
         "eval": metrics,
+        "stream_eval": [
+            evaluate_stream(model, length, args, seed + 3, device)
+            for length in args.stream_eval_lengths
+        ] if architecture in ("reflex", "delta") else [],
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--text", type=Path, help="Normalize CRLF and hold out the final 10%% of bytes")
-    parser.add_argument("--architectures", nargs="+", choices=("attention", "reflex"),
+    parser.add_argument("--architectures", nargs="+", choices=("attention", "reflex", "delta", "memory_attention"),
                         default=["attention", "reflex"])
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--seeds", type=int, nargs="+", default=[7, 19, 42])
@@ -169,6 +253,21 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--address-width", type=int, default=64)
+    parser.add_argument("--value-width", type=int, default=16)
+    parser.add_argument("--scan-chunk", type=int, default=32)
+    parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
+    parser.add_argument("--recall-rewrites", type=int, default=0)
+    parser.add_argument("--recall-queries", type=int, default=8)
+    parser.add_argument("--eval-recall-bindings", type=int)
+    parser.add_argument("--eval-recall-rewrites", type=int)
+    parser.add_argument("--hide-query-answers", action="store_true",
+                        help="Remove earlier query answers from the model input")
+    parser.add_argument("--stream-eval-lengths", type=int, nargs="+", default=[],
+                        help="Evaluate long distance recall incrementally on fixed-state models")
+    parser.add_argument("--stream-key-noise", type=float, default=0.0,
+                        help="Fraction of streaming filler replaced by individual key tokens")
+    parser.add_argument("--query-loss-weight", type=float, default=0.5)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--lr", type=float, default=0.003)
     args = parser.parse_args()
@@ -179,9 +278,35 @@ def main() -> None:
         parser.error("batch-size, eval-batches and threads must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("lr must be positive and finite")
+    if not 0 <= args.query_loss_weight <= 1:
+        parser.error("query-loss-weight must be within 0..1")
     minimum = 1 if args.text else 12
     if not all(minimum <= length <= MAX_CONTEXT for length in [args.length, *args.eval_lengths]):
         parser.error(f"all lengths must be within {minimum}..{MAX_CONTEXT}")
+    args.train_episode = args.eval_episode = None
+    if args.recall_bindings is not None:
+        if args.text:
+            parser.error("recall-bindings and text are separate training tasks")
+        eval_bindings = args.recall_bindings if args.eval_recall_bindings is None else args.eval_recall_bindings
+        eval_rewrites = args.recall_rewrites if args.eval_recall_rewrites is None else args.eval_recall_rewrites
+        args.train_episode = (args.recall_bindings, args.recall_rewrites, args.recall_queries)
+        args.eval_episode = (eval_bindings, eval_rewrites, min(args.recall_queries, eval_bindings))
+        for spec, length in ((args.train_episode, args.length), (args.eval_episode, min(args.eval_lengths))):
+            bindings, rewrites, queries = spec
+            if not 1 <= queries <= bindings <= 64 or rewrites < 0 or 3 * sum(spec) > length + 1:
+                parser.error("recall bindings, rewrites, and queries must fit in the context and 64-key vocabulary")
+    elif args.hide_query_answers or args.eval_recall_bindings is not None or args.eval_recall_rewrites is not None:
+        parser.error("hiding query answers and eval recall overrides require recall-bindings")
+    if args.stream_eval_lengths:
+        if args.eval_episode is None or not args.hide_query_answers:
+            parser.error("stream eval requires recall-bindings and hide-query-answers")
+        if not any(architecture in ("reflex", "delta") for architecture in args.architectures):
+            parser.error("stream eval requires a fixed-size memory architecture")
+        minimum_stream = 3 * sum(args.eval_episode) - 1
+        if any(not minimum_stream <= length <= MAX_CONTEXT for length in args.stream_eval_lengths):
+            parser.error(f"stream eval lengths must be within {minimum_stream}..{MAX_CONTEXT}")
+    if not 0 <= args.stream_key_noise <= 1 or (args.stream_key_noise and not args.stream_eval_lengths):
+        parser.error("stream-key-noise must be within 0..1 and requires stream eval")
 
     torch.set_num_threads(args.threads)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu")
@@ -204,7 +329,11 @@ def main() -> None:
             "held_out_bytes": len(content) - boundary,
         }
     try:
-        config = ModelConfig(256 if args.text else _VOCAB, args.width, args.layers, args.heads)
+        vocab = 256 if args.text else token_vocab_size(64, 16) if args.train_episode else _VOCAB
+        config = ModelConfig(
+            vocab, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
+            address_width=args.address_width, value_width=args.value_width,
+        )
     except ValueError as error:
         parser.error(str(error))
 
@@ -215,7 +344,7 @@ def main() -> None:
     print(json.dumps({
         "torch": str(torch.__version__),
         "device": str(device),
-        "workload": "byte-level" if args.text else "associative-recall",
+        "workload": "byte-level" if args.text else "token-recall" if args.train_episode else "associative-recall",
         "corpus": corpus,
         "config": vars(args),
         "results": results,
