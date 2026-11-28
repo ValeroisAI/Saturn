@@ -84,8 +84,43 @@ In the 128-token training run, both architectures solved **135/2,304** held-out 
 
 As a byte-level smoke test, we used Mercury's README at commit `e86d4e6`, with line endings normalized and the final 1,845 bytes held out. The three-seed median perplexities at lengths 128 and 512 were **10.56 and 11.55** for Saturn, and **10.80 and 19.79** for full attention. This single-document corpus measures the byte training path and is too small to establish a language-model quality difference. [Mercury README at the tested revision](https://github.com/ValeroisAI/Mercury/blob/e86d4e6f1689d71ed7838da8794b7c21f265a6c2/README.md)
 
+## Learned associative memory
+
+The controlled recall benchmark provides explicit write and query events. The models share learned address and value embeddings and a value classifier. Each held-out episode contains new random bindings among familiar key and value IDs. Queries follow the write prefix and exercise the latest binding after repeated writes.
+
+```sh
+python -m saturn.recall_benchmark
+python -m saturn.recall_benchmark --architectures delta --stream-lengths 256000 1000000 --stream-bindings 16
+python -m saturn.recall_benchmark --architectures delta --width 64 --value-width 16 --stream-lengths 256000 1000000 --stream-bindings 64
+```
+
+Full attention uses a learned recency bias. Sum memory adds each outer product to a fixed matrix. Delta memory corrects the error at the written address before adding the outer product. Chunked writes use a triangular solve. A test checks the result and gradients against sequential updates. This experiment studies an established delta rule with separately sized address and value features. [Parallelizing linear transformers with the delta rule](https://arxiv.org/abs/2406.06484)
+
+At width 32, the three models have about 3,089 learned parameters. Each trained on 300 steps of 32 episodes with 16 initial keys and eight rewrites. Combined query accuracy over held-out episodes from three seeds:
+
+| Initial keys | Rewrites | Full attention | Sum memory | Delta memory |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 4 | 100.00% | 78.42% | 100.00% |
+| 16 | 8 | 99.99% | 78.94% | 99.81% |
+| 32 | 16 | 99.98% | 78.35% | 94.74% |
+| 64 | 32 | 99.88% | 73.55% | 64.40% |
+
+Delta answered all **7,449/7,449** rewritten-key queries correctly in the 16-key case. The 64-key case exposes interference between bindings that share the same matrix. With one CPU thread and width 32, median training throughput was **17.5K episodes/s** for attention, **21.7K** for sum, and **14.3K** for delta. Increasing the delta block from 16 to 32 writes eliminated one triangular solve per training episode and raised delta throughput from **13.1K to 14.3K episodes/s** with identical query counts.
+
+Changing the allocation from **32×32 to 64×16** keeps the FP32 state at **4 KiB** per stream and raises learned parameters from 3,089 to 4,625. The new shape scored **18,243/18,432 (98.97%)** in the 64-key, 32-rewrite case. The earlier square model scored **11,870/18,432 (64.40%)**.
+
+The million-event test writes initial anchors once and then rewrites only hot keys. Query counts are aggregated across three seeds. State size is the storage carried through the stream.
+
+| Active keys | Delta state shape | Old anchors | Hot keys | State bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 32×32 | 12/12 | 36/36 | 4,096 |
+| 64 | 32×32 | 0/48 | 110/144 | 4,096 |
+| 64 | 64×16 | 34/48 | 142/144 | 4,096 |
+
+This workload tests recall over a million explicit events after short-episode training. End-to-end token prediction with the same memory remains an open experiment.
+
 ## Next experiment
 
-Build a controlled associative-recall task on which full attention reliably learns the bindings, then test a learned key-value memory alongside the diagonal mixer. Compare full attention, Gated DeltaNet, and Saturn at matched training budgets. Report held-out perplexity, recall by key age and working-set size, prefill, decode, and peak memory. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Combine the rectangular memory with the causal token mixer and learn the write gate from token context. Use a synthetic token task with a verified full-attention control, then compare full attention, Gated DeltaNet, and Saturn on held-out text at matched training budgets. Measure the prefill, decode, and memory costs of each change. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

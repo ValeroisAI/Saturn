@@ -1,0 +1,71 @@
+import unittest
+
+import torch
+from torch.nn import functional as F
+
+from saturn.associative import AssociativeRecall, delta_write
+from saturn.recall_benchmark import evaluate_long_stream
+
+
+class AssociativeTests(unittest.TestCase):
+    def test_delta_block_matches_sequential_outputs_and_gradients(self):
+        rng = torch.Generator().manual_seed(13)
+        keys = F.normalize(torch.randn(2, 9, 5, dtype=torch.float64, generator=rng), dim=-1)
+        values = torch.randn(2, 9, 3, dtype=torch.float64, generator=rng)
+        initial = torch.randn(2, 5, 3, dtype=torch.float64, generator=rng)
+        rates = torch.rand(2, 9, dtype=torch.float64, generator=rng)
+        inputs = initial, keys, values, rates
+        for tensor in inputs:
+            tensor.requires_grad_()
+        expected = initial
+        for index in range(keys.size(1)):
+            key = keys[:, index:index + 1]
+            error = values[:, index:index + 1] - key @ expected
+            expected = expected + key.transpose(1, 2) @ (rates[:, index, None, None] * error)
+        measured = delta_write(*inputs)
+        torch.testing.assert_close(measured, expected)
+        measured_grads = torch.autograd.grad(measured.square().sum(), inputs)
+        expected_grads = torch.autograd.grad(expected.square().sum(), inputs)
+        for measured_grad, expected_grad in zip(measured_grads, expected_grads):
+            torch.testing.assert_close(measured_grad, expected_grad)
+
+    def test_delta_overwrites_an_exact_address_without_erasing_orthogonal_binding(self):
+        keys = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]])
+        values = torch.tensor([[[2.0], [4.0], [8.0]]])
+        memory = delta_write(torch.zeros(1, 2, 1), keys, values, torch.ones(1, 3))
+        torch.testing.assert_close(memory[0, :, 0], torch.tensor([8.0, 4.0]))
+
+    def test_chunked_write_and_query_match_batched_evaluation(self):
+        torch.manual_seed(7)
+        key_ids = torch.randint(8, (2, 17))
+        value_ids = torch.randint(4, (2, 17))
+        query_ids = torch.tensor([[0, 1, 2], [5, 7, 3]])
+        for architecture in ("sum", "delta"):
+            model = AssociativeRecall(
+                architecture, key_count=8, value_count=4, width=12, write_chunk=5, value_width=8,
+            )
+            memory = model.write(key_ids[:, :9], value_ids[:, :9])
+            memory = model.write(key_ids[:, 9:], value_ids[:, 9:], memory)
+            self.assertEqual(memory.shape, (2, 12, 8))
+            torch.testing.assert_close(model.read(query_ids, memory), model(key_ids, value_ids, query_ids))
+
+    def test_attention_supports_values_larger_than_addresses(self):
+        model = AssociativeRecall("attention", key_count=8, value_count=4, width=6, value_width=12)
+        logits = model(torch.tensor([[0, 1, 4]]), torch.tensor([[2, 3, 0]]), torch.tensor([[4, 0]]))
+        self.assertEqual(logits.shape, (1, 2, 4))
+        self.assertTrue(torch.isfinite(logits).all())
+
+    def test_long_stream_oracle_tracks_last_rewrite_and_preserves_early_anchors(self):
+        model = AssociativeRecall("delta", key_count=8, value_count=4, width=8)
+        with torch.no_grad():
+            model.keys.weight.copy_(torch.eye(8))
+            model.values.weight.copy_(torch.eye(4, 8))
+            model.classify.weight.copy_(torch.eye(4, 8))
+            model.classify.bias.zero_()
+            model.write_logit.fill_(100)
+        result = evaluate_long_stream(model, 4_113, 8, 42, torch.device("cpu"))
+        self.assertEqual(result["events"], 4_113)
+        self.assertEqual(result["rewrite_events"], 4_097)
+        self.assertEqual(result["state_tensor_bytes"], 256)
+        self.assertEqual(result["anchors"], {"correct": 2, "queries": 2})
+        self.assertEqual(result["hot_region"], {"correct": 6, "queries": 6})
