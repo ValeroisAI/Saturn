@@ -389,6 +389,6 @@ At weight 1, median write rate on marked writes at 512 tokens was 0.791, compare
 
 ## Next experiment
 
-Measure whether repeated, high-write-rate distractor patterns still destabilize the trained memory. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+A 65,536-token stress probe filled the gap with the same unmarked key/value pair. The pair was chosen by maximizing the average first-layer write rate across the three unpenalized checkpoints. On two fixed examples per checkpoint, recall was 66/72 without the gap penalty and 69/72 with weight 1. Median relative memory drift increased from 0.01335 to 0.01589. A single repeated pair concentrates writes on one region of memory. The next probe should alternate among distinct high-write-rate keys to measure interference across more addresses. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
