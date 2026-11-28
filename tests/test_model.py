@@ -6,7 +6,9 @@ from torch.nn import functional as F
 
 from saturn.associative import delta_read_write
 from saturn.model import MAX_CONTEXT, CausalLM, ModelConfig, _scan
-from saturn.train import evaluate_stream, make_batch, mean_squared_address_overlap, recall_batch, text_batch
+from saturn.train import (
+    evaluate_stream, forward_with_memory_drift, make_batch, mean_squared_address_overlap, recall_batch, text_batch,
+)
 
 
 class ScanTests(unittest.TestCase):
@@ -165,6 +167,35 @@ class ModelTests(unittest.TestCase):
 
 
 class TrainingDataTests(unittest.TestCase):
+    def test_memory_drift_matches_full_logits_and_backpropagates(self):
+        torch.manual_seed(42)
+        config = ModelConfig(86, width=16, layers=2, heads=2, write_gate="sparse",
+                             write_gate_bias=-1, write_gate_combine="product")
+        model = CausalLM(config, "delta").train()
+        episode = (8, 3, 5)
+        batch = make_batch(None, 79, 2, torch.Generator().manual_seed(7), torch.device("cpu"), episode)
+        logits, drift = forward_with_memory_drift(model, batch.tokens, episode)
+        full = model(batch.tokens)
+        torch.testing.assert_close(logits, full, rtol=1e-5, atol=1e-6)
+        address = model.blocks[0].mixer.address.weight
+        split_grad, = torch.autograd.grad(logits.square().mean(), address, retain_graph=True)
+        full_grad, = torch.autograd.grad(full.square().mean(), address)
+        torch.testing.assert_close(split_grad, full_grad, rtol=1e-4, atol=1e-7)
+        self.assertGreater(drift.item(), 0)
+        drift.backward()
+        for block in model.blocks:
+            grad = block.mixer.write_context.weight.grad
+            self.assertTrue(grad.isfinite().all() and grad.abs().sum() > 0)
+
+    def test_gapless_episode_has_zero_memory_drift(self):
+        model = CausalLM(ModelConfig(86, width=16, layers=1, heads=2), "delta")
+        episode = (4, 2, 3)
+        length = 3 * sum(episode) - 1
+        batch = make_batch(None, length, 2, torch.Generator().manual_seed(7), torch.device("cpu"), episode)
+        logits, drift = forward_with_memory_drift(model, batch.tokens, episode)
+        torch.testing.assert_close(logits, model(batch.tokens))
+        self.assertEqual(drift.item(), 0.0)
+
     def test_address_overlap_matches_pairwise_formula_and_gradient(self):
         torch.manual_seed(5)
         for count, width in ((9, 4), (4, 9)):

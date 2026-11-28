@@ -344,8 +344,24 @@ On a 512-token memory update with the 128×8 shape, the old route and grouped ro
 
 Using the saved product-gate checkpoints, the median million-token dense-gap time fell from **3.57 s to 2.60 s** over six paired CPU trials. Recall was **40/72** in both passes, with identical scores in every episode. On an 8,192-token dense-pair prefix from a saved checkpoint, the maximum absolute logit difference was **3.34e-6**. The two-layer WikiText-2 checkpoint ran at **149K** and **147K prefill tokens/s** in the corresponding two-run median at one million tokens, with **9.5 KiB** of persistent state.
 
+## Penalizing memory drift during training
+
+The optional `--memory-drift-weight` splits each synthetic episode into its write prefix, distractor gap, and query suffix. It measures mean squared change in the memory matrix across the gap, divided per stream and layer by one plus the detached squared prefix norm. All segments still contribute their usual token logits and can pass gradients through state. A weight of zero uses the same segmented computation for the control.
+
+The product-gate model used the 48-key pair-training recipe with address separation weight 20. The dense held-out streams contained unmarked key/value pairs in 12.5% of gap slots.
+
+| Drift weight | Median relative drift at 512 tokens | Clean 2,048-token recall | Dense 1M-token recall |
+| ---: | ---: | ---: | ---: |
+| 0 | 0.00498706 | 2,284/2,304 | 26/72 |
+| 0.3 | 0.00056504 | 2,270/2,304 | 64/72 |
+| 3 | 0.00000038 | 857/2,304 | 24/72 |
+
+Weight 0.3 increased earlier-binding recall from **11/36 to 30/36** at a million tokens. At weight 3, two seeds lost almost all prefix memory energy in a separate fixed-batch diagnostic and answered near chance. Median segmented training throughput was **97.7K tokens/s** at weight zero and **97.2K** at weight 0.3. The one-pass product-gate run reached 138K tokens/s in the earlier measurement. All streaming models use 4,864 bytes of state.
+
+With the same paired episodes and 12.5% pair slots, the control and weight 0.3 scored **51/72 and 63/72** at 262,144 tokens, then **39/72 and 62/72** at 524,288 tokens. At one million tokens and 25% pair slots, they scored **6/72 and 59/72**.
+
 ## Next experiment
 
-Measure whether penalizing memory drift across a known synthetic distractor gap can improve dense-pair recall. Keep write decisions learned from tokens and compare against the same product-gate model and training budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Collect the two training states from a single forward pass to reduce the cost of the drift objective. Check snapshot and gradient parity against segmented training, then compare throughput and held-out recall. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

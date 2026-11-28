@@ -126,12 +126,36 @@ def _address_overlap(model: CausalLM) -> Tensor:
     return mean_squared_address_overlap(addresses)
 
 
+def forward_with_memory_drift(
+    model: CausalLM, tokens: Tensor, episode: tuple[int, int, int],
+) -> tuple[Tensor, Tensor]:
+    """Run differentiable causal segments and measure drift across the synthetic gap."""
+    bindings, rewrites, queries = episode
+    gap_start = 3 * (bindings + rewrites)
+    gap_end = tokens.size(1) - (3 * queries - 1)
+    if gap_start == gap_end:
+        logits = model(tokens)
+        return logits, logits.new_zeros(())
+    prefix, before = model.stream(tokens[:, :gap_start])
+    gap, after = model.stream(tokens[:, gap_start:gap_end], before)
+    suffix, _ = model.stream(tokens[:, gap_end:], after)
+    drift = [
+        (end.memory - start.memory).square().sum(dim=(-2, -1))
+        / (1 + start.memory.detach().square().sum(dim=(-2, -1)))
+        for start, end in zip(before.layers, after.layers)
+    ]
+    return torch.cat((prefix, gap, suffix), dim=1), torch.stack(drift).mean()
+
+
 @torch.inference_mode()
-def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: int, device) -> dict:
+def evaluate(
+    model: CausalLM, corpus: Tensor | None, length: int, args, seed: int, device, *,
+    measure_drift: bool = False,
+) -> dict:
     model.eval()
     rng = torch.Generator().manual_seed(seed)
     noise_rng = torch.Generator().manual_seed(seed ^ 0xCA51)
-    token_loss, answer_loss = [], []
+    token_loss, answer_loss, drift_values = [], [], []
     correct = {"earlier": 0, "later": 0}
     totals = {"earlier": 0, "later": 0}
     if args.eval_episode is not None:
@@ -143,7 +167,11 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
         batch = make_batch(corpus, length, args.eval_batch_size, rng, device,
                            args.eval_episode, args.hide_query_answers, args.recall_key_noise, noise_rng,
                            pair_noise=args.recall_pair_noise)
-        logits = model(batch.tokens)
+        if measure_drift:
+            logits, drift = forward_with_memory_drift(model, batch.tokens, args.eval_episode)
+            drift_values.append(drift.item())
+        else:
+            logits = model(batch.tokens)
         token_loss.append(F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten()).item())
         if batch.answer_positions is not None:
             answers = logits[:, batch.answer_positions]
@@ -172,6 +200,8 @@ def evaluate(model: CausalLM, corpus: Tensor | None, length: int, args, seed: in
     result = {"length": length, "loss": loss, "perplexity": math.exp(loss)}
     if corpus is not None:
         result["bits_per_byte"] = loss / math.log(2)
+    if drift_values:
+        result["relative_memory_drift"] = statistics.mean(drift_values)
     if answer_loss:
         result.update(
             answer_loss=statistics.mean(answer_loss),
@@ -248,7 +278,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
     addressed = architecture in ("delta", "memory_attention")
     with torch.no_grad():
         initial_overlap = _address_overlap(model).item() if addressed else None
-    baseline = [evaluate(model, eval_corpus, length, args, seed + 2, device)
+    split_gap = args.memory_drift_weight is not None
+    baseline = [evaluate(model, eval_corpus, length, args, seed + 2, device, measure_drift=split_gap)
                 for length in args.eval_lengths]
     model.train()
     if device.type == "cuda":
@@ -261,7 +292,10 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
                            args.train_episode, args.hide_query_answers, args.recall_key_noise, noise_rng,
                            pair_noise=args.recall_pair_noise)
         optimizer.zero_grad(set_to_none=True)
-        logits = model(batch.tokens)
+        if split_gap:
+            logits, drift = forward_with_memory_drift(model, batch.tokens, args.train_episode)
+        else:
+            logits = model(batch.tokens)
         loss = F.cross_entropy(logits.flatten(0, 1), batch.targets.flatten())
         if batch.answer_positions is not None:
             answer_logits = logits[:, batch.answer_positions]
@@ -270,6 +304,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
             loss = (1 - args.query_loss_weight) * loss + args.query_loss_weight * query_loss
         if args.address_separation_weight:
             loss = loss + args.address_separation_weight * _address_overlap(model)
+        if args.memory_drift_weight:
+            loss = loss + args.memory_drift_weight * drift
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -278,7 +314,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
     training_peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
     with torch.no_grad():
         final_overlap = _address_overlap(model).item() if addressed else None
-    metrics = [evaluate(model, eval_corpus, length, args, seed + 2, device)
+    metrics = [evaluate(model, eval_corpus, length, args, seed + 2, device, measure_drift=split_gap)
                for length in args.eval_lengths]
     checkpoint = None
     if args.checkpoint_dir is not None:
@@ -335,6 +371,8 @@ def main() -> None:
                         help="Add logits or multiply separate content and context gate rates")
     parser.add_argument("--address-separation-weight", type=float, default=0.0,
                         help="Penalize squared overlap between distinct first-layer token addresses in training")
+    parser.add_argument("--memory-drift-weight", type=float,
+                        help="Penalize memory changes across the synthetic gap; 0 enables the segmented control")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
     parser.add_argument("--recall-rewrites", type=int, default=0)
     parser.add_argument("--recall-queries", type=int, default=8)
@@ -400,6 +438,13 @@ def main() -> None:
                 parser.error("recall bindings, rewrites, and queries must fit in the context and 64-key vocabulary")
     elif args.hide_query_answers or args.eval_recall_bindings is not None or args.eval_recall_rewrites is not None:
         parser.error("hiding query answers and eval recall overrides require recall-bindings")
+    if args.memory_drift_weight is not None:
+        if not math.isfinite(args.memory_drift_weight) or args.memory_drift_weight < 0:
+            parser.error("memory-drift-weight must be finite and nonnegative")
+        if args.train_episode is None or any(architecture != "delta" for architecture in args.architectures):
+            parser.error("memory drift requires delta and recall-bindings")
+        if args.length <= 3 * sum(args.train_episode) - 1:
+            parser.error("memory drift requires a nonempty training gap")
     if args.stream_eval_lengths:
         if args.eval_episode is None or not args.hide_query_answers:
             parser.error("stream eval requires recall-bindings and hide-query-answers")
