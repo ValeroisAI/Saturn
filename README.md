@@ -346,7 +346,7 @@ Using the saved product-gate checkpoints, the median million-token dense-gap tim
 
 ## Penalizing memory drift during training
 
-The optional `--memory-drift-weight` splits each synthetic episode into its write prefix, distractor gap, and query suffix. It measures mean squared change in the memory matrix across the gap, divided per stream and layer by one plus the detached squared prefix norm. All segments still contribute their usual token logits and can pass gradients through state. A weight of zero uses the same segmented computation for the control.
+The optional `--memory-drift-weight` measures mean squared change in the memory matrix across the synthetic distractor gap, divided per stream and layer by one plus the detached squared prefix norm. A weight of zero measures drift without applying a penalty. The initial implementation processed the write prefix, distractor gap, and query suffix with three differentiable stream calls.
 
 The product-gate model used the 48-key pair-training recipe with address separation weight 20. The dense held-out streams contained unmarked key/value pairs in 12.5% of gap slots.
 
@@ -360,8 +360,21 @@ Weight 0.3 increased earlier-binding recall from **11/36 to 30/36** at a million
 
 With the same paired episodes and 12.5% pair slots, the control and weight 0.3 scored **51/72 and 63/72** at 262,144 tokens, then **39/72 and 62/72** at 524,288 tokens. At one million tokens and 25% pair slots, they scored **6/72 and 59/72**.
 
+### Single-pass memory snapshots
+
+The current training path runs the whole episode through each layer once. The delta scan captures two memory matrices using the relevant prefix of the triangular solve. Block boundaries reuse the carried state. Tests compare boundary and padded-tail snapshots against prefix scans and compare all parameter gradients against the three-call implementation.
+
+Both implementations used the same 600-step CPU recipe, four threads and training seeds 7, 19 and 42. Each million-token column uses two shared evaluation episodes per trained checkpoint.
+
+| Drift implementation (weight 0.3) | Median train tokens/s | Clean 2,048-token recall | 1M recall (12.5% pairs) | 1M recall (25% pairs) |
+| --- | ---: | ---: | ---: | ---: |
+| Three stream calls | 97,192 | 2,270/2,304 | 64/72 | 59/72 |
+| Single-pass snapshots | 136,665 | 2,267/2,304 | 58/72 | 54/72 |
+
+Training throughput increased by 41%. Stream state remains 4,864 bytes. New training runs scored lower on both dense million-token checks. These results cover two held-out episodes per density.
+
 ## Next experiment
 
-Collect the two training states from a single forward pass to reduce the cost of the drift objective. Check snapshot and gradient parity against segmented training, then compare throughput and held-out recall. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Evaluate the two sets of checkpoints on more paired million-token episodes to measure the size and consistency of the recall gap. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

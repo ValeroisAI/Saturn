@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
-from .associative import delta_read_grouped, delta_read_packed, delta_scan
+from .associative import delta_read_grouped, delta_read_packed, delta_scan, delta_scan_with_snapshots
 from .kv_cache import AttentionCache, LayerKV
 
 
@@ -260,14 +260,28 @@ class TokenMemoryMixer(nn.Module):
             reads = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=12.0)
             return local + self.output(reads.squeeze(1)[..., :payload.size(-1)]), None
 
-        dtype = torch.float64 if payload.dtype == torch.float64 else torch.float32
-        keys, queries, payload = keys.to(dtype), queries.to(dtype), payload.to(dtype)
-        rates = self._rates(gate.to(dtype))
-        memory = (keys.new_zeros(x.size(0), keys.size(-1), payload.size(-1))
-                  if state is None else state.memory)
-        output, memory = self._update_memory(memory, keys, payload, queries, rates)
+        inputs = self._delta_inputs(keys, queries, payload, gate, state)
+        output, memory = self._update_memory(*inputs)
         output = local + self.output(output.to(local.dtype))
         return output, LayerState(memory, tail.clone(memory_format=torch.contiguous_format))
+
+    def forward_with_snapshots(
+        self, x: Tensor, positions: tuple[int, ...],
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+        keys, queries, payload, gate, local, _ = self._features(x, None)
+        inputs = self._delta_inputs(keys, queries, payload, gate, None)
+        reads, snapshots = delta_scan_with_snapshots(*inputs, self.chunk, positions)
+        return local + self.output(reads.to(local.dtype)), snapshots
+
+    def _delta_inputs(
+        self, keys: Tensor, queries: Tensor, values: Tensor, gate: Tensor, state: LayerState | None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        dtype = torch.float64 if values.dtype == torch.float64 else torch.float32
+        keys, queries, values = keys.to(dtype), queries.to(dtype), values.to(dtype)
+        rates = self._rates(gate.to(dtype))
+        memory = (keys.new_zeros(keys.size(0), keys.size(-1), values.size(-1))
+                  if state is None else state.memory)
+        return memory, keys, values, queries, rates
 
     def _update_memory(
         self, memory: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor,
@@ -337,6 +351,12 @@ class Block(nn.Module):
         mixed, next_state = self.mixer(self.mix_norm(x), state)
         return self._residual(x, mixed), next_state
 
+    def forward_with_snapshots(
+        self, x: Tensor, positions: tuple[int, ...],
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+        mixed, snapshots = self.mixer.forward_with_snapshots(self.mix_norm(x), positions)
+        return self._residual(x, mixed), snapshots
+
     def forward_cached(self, x: Tensor, cache: LayerKV, position: int) -> tuple[Tensor, Tensor | None]:
         mixed, history = self.mixer.forward_cached(self.mix_norm(x), cache, position)
         return self._residual(x, mixed), history
@@ -367,6 +387,20 @@ class CausalLM(nn.Module):
 
     def forward(self, tokens: Tensor) -> Tensor:
         return self._run(tokens, None)[0]
+
+    def forward_with_memory_snapshots(
+        self, tokens: Tensor, positions: tuple[int, ...],
+    ) -> tuple[Tensor, tuple[tuple[Tensor, ...], ...]]:
+        """Return logits and delta memory matrices at each position, grouped by layer."""
+        if self.architecture != "delta":
+            raise ValueError("memory snapshots require the delta architecture")
+        self._window_end(tokens, 0)
+        x = self.embedding(tokens)
+        layers = []
+        for block in self.blocks:
+            x, snapshots = block.forward_with_snapshots(x, positions)
+            layers.append(snapshots)
+        return self._logits(x, False), tuple(layers)
 
     def stream(
         self, tokens: Tensor, state: StreamState | None = None, *, last_only: bool = False,
@@ -414,15 +448,18 @@ class CausalLM(nn.Module):
             x = x[:, -1:]
         return F.linear(self.output_norm(x), self.embedding.weight)
 
-    def _run(
-        self, tokens: Tensor, state: StreamState | None, *, last_only: bool = False,
-    ) -> tuple[Tensor, StreamState]:
+    def _window_end(self, tokens: Tensor, position: int) -> int:
         if tokens.ndim != 2 or tokens.size(1) == 0:
             raise ValueError("tokens must be a nonempty [batch, time] tensor")
-        position = state.position if state is not None else 0
         end = position + tokens.size(1)
         if not 0 <= position < end <= self.config.max_context:
             raise ValueError(f"stream exceeds its {self.config.max_context:,}-token context")
+        return end
+
+    def _run(
+        self, tokens: Tensor, state: StreamState | None, *, last_only: bool = False,
+    ) -> tuple[Tensor, StreamState]:
+        end = self._window_end(tokens, state.position if state is not None else 0)
         if state is not None and len(state.layers) != len(self.blocks):
             raise ValueError("stream state layer count must match the model")
         x = self.embedding(tokens)

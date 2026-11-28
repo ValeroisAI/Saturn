@@ -42,6 +42,31 @@ def delta_scan(
     steps = keys.size(1)
     if steps <= chunk:
         return delta_read_write(state, keys, values, queries, rates)
+    reads, state, _ = _delta_scan_blocks(state, keys, values, queries, rates, chunk, ())
+    return reads, state
+
+
+def delta_scan_with_snapshots(
+    state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
+    positions: tuple[int, ...],
+) -> tuple[Tensor, tuple[Tensor, ...]]:
+    """Return causal reads and states after the requested token counts."""
+    steps = keys.size(1)
+    if not positions or any(
+        not before < after <= steps for before, after in zip((0, *positions), positions)
+    ):
+        raise ValueError("snapshot positions must be increasing token counts within the sequence")
+    reads, _, snapshots = _delta_scan_blocks(
+        state, keys, values, queries, rates, min(chunk, steps), positions,
+    )
+    return reads, snapshots
+
+
+def _delta_scan_blocks(
+    state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
+    positions: tuple[int, ...],
+) -> tuple[Tensor, Tensor, tuple[Tensor, ...]]:
+    steps = keys.size(1)
 
     padding = (-steps) % chunk
     if padding:
@@ -57,16 +82,30 @@ def delta_scan(
     influence = influence.tril()
 
     reads = []
-    for feature, value, rate, matrix, score, key_t in zip(
+    snapshots = []
+    pending = iter(positions)
+    position = next(pending, None)
+    blocks = zip(
         features.unbind(1), values.unbind(1), rates.unbind(1), lower.unbind(1),
         influence.unbind(1), transposed.unbind(1),
-    ):
+    )
+    for block, (feature, value, rate, matrix, score, key_t) in enumerate(blocks):
         key_read, query_read = (feature @ state).split(chunk, dim=-2)
         residual = (value - key_read) * rate.unsqueeze(-1)
         corrections = torch.linalg.solve_triangular(matrix, residual, upper=False, unitriangular=True)
         reads.append(torch.baddbmm(query_read, score, corrections))
-        state = torch.baddbmm(state, key_t, corrections)
-    return torch.cat(reads, dim=1)[:, :steps], state
+        incoming = state
+        state = torch.baddbmm(incoming, key_t, corrections)
+        end = (block + 1) * chunk
+        while position is not None and position <= end:
+            width = position - block * chunk
+            # The triangular solve makes these corrections independent of later writes.
+            snapshot = state if width == chunk else torch.baddbmm(
+                incoming, key_t[:, :, :width], corrections[:, :width],
+            )
+            snapshots.append(snapshot)
+            position = next(pending, None)
+    return torch.cat(reads, dim=1)[:, :steps], state, tuple(snapshots)
 
 
 def delta_read_packed(

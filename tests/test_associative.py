@@ -4,7 +4,8 @@ import torch
 from torch.nn import functional as F
 
 from saturn.associative import (
-    AssociativeRecall, delta_read_grouped, delta_read_packed, delta_read_write, delta_scan, delta_write,
+    AssociativeRecall, delta_read_grouped, delta_read_packed, delta_read_write, delta_scan,
+    delta_scan_with_snapshots, delta_write,
 )
 from saturn.recall_benchmark import evaluate_long_stream
 
@@ -67,6 +68,26 @@ class AssociativeTests(unittest.TestCase):
         expected, expected_state = delta_read_write(state, keys, values, queries, rates)
         torch.testing.assert_close(packed, expected)
         torch.testing.assert_close(final, expected_state)
+
+    def test_snapshots_match_prefixes_at_block_boundaries_and_padded_tail(self):
+        rng = torch.Generator().manual_seed(19)
+        state = torch.randn(2, 7, 4, generator=rng)
+        keys = F.normalize(torch.randn(2, 19, 7, generator=rng), dim=-1)
+        values = torch.randn(2, 19, 4, generator=rng)
+        queries = F.normalize(torch.randn(2, 19, 7, generator=rng), dim=-1)
+        rates = torch.rand(2, 19, generator=rng)
+        for chunk in (1, 8, 32):
+            positions = (1, 5, 8, 9, 17, 19)
+            reads, snapshots = delta_scan_with_snapshots(
+                state, keys, values, queries, rates, chunk, positions,
+            )
+            expected, _ = delta_scan(state, keys, values, queries, rates, chunk)
+            torch.testing.assert_close(reads, expected)
+            self.assertEqual(len(snapshots), len(positions))
+            for end, snapshot in zip(positions, snapshots):
+                _, prefix = delta_scan(state, keys[:, :end], values[:, :end],
+                                       queries[:, :end], rates[:, :end], chunk)
+                torch.testing.assert_close(snapshot, prefix)
 
     def test_delta_block_matches_sequential_outputs_and_gradients(self):
         rng = torch.Generator().manual_seed(13)

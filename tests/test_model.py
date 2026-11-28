@@ -167,25 +167,32 @@ class ModelTests(unittest.TestCase):
 
 
 class TrainingDataTests(unittest.TestCase):
-    def test_memory_drift_matches_full_logits_and_backpropagates(self):
+    def test_memory_drift_matches_segmented_stream_and_gradients(self):
         torch.manual_seed(42)
         config = ModelConfig(86, width=16, layers=2, heads=2, write_gate="sparse",
                              write_gate_bias=-1, write_gate_combine="product")
-        model = CausalLM(config, "delta").train()
+        model = CausalLM(config, "delta").double().train()
         episode = (8, 3, 5)
         batch = make_batch(None, 79, 2, torch.Generator().manual_seed(7), torch.device("cpu"), episode)
         logits, drift = forward_with_memory_drift(model, batch.tokens, episode)
-        full = model(batch.tokens)
-        torch.testing.assert_close(logits, full, rtol=1e-5, atol=1e-6)
-        address = model.blocks[0].mixer.address.weight
-        split_grad, = torch.autograd.grad(logits.square().mean(), address, retain_graph=True)
-        full_grad, = torch.autograd.grad(full.square().mean(), address)
-        torch.testing.assert_close(split_grad, full_grad, rtol=1e-4, atol=1e-7)
+        torch.testing.assert_close(logits, model(batch.tokens))
+        prefix, before = model.stream(batch.tokens[:, :33])
+        gap, after = model.stream(batch.tokens[:, 33:65], before)
+        suffix, _ = model.stream(batch.tokens[:, 65:], after)
+        segmented_logits = torch.cat((prefix, gap, suffix), dim=1)
+        segmented_drift = torch.stack([
+            (end.memory - start.memory).square().sum(dim=(-2, -1))
+            / (1 + start.memory.detach().square().sum(dim=(-2, -1)))
+            for start, end in zip(before.layers, after.layers)
+        ]).mean()
+        torch.testing.assert_close(logits, segmented_logits)
+        torch.testing.assert_close(drift, segmented_drift)
         self.assertGreater(drift.item(), 0)
-        drift.backward()
-        for block in model.blocks:
-            grad = block.mixer.write_context.weight.grad
-            self.assertTrue(grad.isfinite().all() and grad.abs().sum() > 0)
+        parameters = tuple(model.parameters())
+        actual = torch.autograd.grad(logits.square().mean() + 0.3 * drift, parameters)
+        expected = torch.autograd.grad(segmented_logits.square().mean() + 0.3 * segmented_drift, parameters)
+        for grad, reference in zip(actual, expected):
+            torch.testing.assert_close(grad, reference)
 
     def test_gapless_episode_has_zero_memory_drift(self):
         model = CausalLM(ModelConfig(86, width=16, layers=1, heads=2), "delta")

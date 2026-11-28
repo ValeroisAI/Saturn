@@ -129,22 +129,20 @@ def _address_overlap(model: CausalLM) -> Tensor:
 def forward_with_memory_drift(
     model: CausalLM, tokens: Tensor, episode: tuple[int, int, int],
 ) -> tuple[Tensor, Tensor]:
-    """Run differentiable causal segments and measure drift across the synthetic gap."""
+    """Capture differentiable memory states on either side of the synthetic gap."""
     bindings, rewrites, queries = episode
     gap_start = 3 * (bindings + rewrites)
     gap_end = tokens.size(1) - (3 * queries - 1)
     if gap_start == gap_end:
         logits = model(tokens)
         return logits, logits.new_zeros(())
-    prefix, before = model.stream(tokens[:, :gap_start])
-    gap, after = model.stream(tokens[:, gap_start:gap_end], before)
-    suffix, _ = model.stream(tokens[:, gap_end:], after)
+    logits, layers = model.forward_with_memory_snapshots(tokens, (gap_start, gap_end))
     drift = [
-        (end.memory - start.memory).square().sum(dim=(-2, -1))
-        / (1 + start.memory.detach().square().sum(dim=(-2, -1)))
-        for start, end in zip(before.layers, after.layers)
+        (end - start).square().sum(dim=(-2, -1))
+        / (1 + start.detach().square().sum(dim=(-2, -1)))
+        for start, end in layers
     ]
-    return torch.cat((prefix, gap, suffix), dim=1), torch.stack(drift).mean()
+    return logits, torch.stack(drift).mean()
 
 
 @torch.inference_mode()
@@ -278,8 +276,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
     addressed = architecture in ("delta", "memory_attention")
     with torch.no_grad():
         initial_overlap = _address_overlap(model).item() if addressed else None
-    split_gap = args.memory_drift_weight is not None
-    baseline = [evaluate(model, eval_corpus, length, args, seed + 2, device, measure_drift=split_gap)
+    measure_drift = args.memory_drift_weight is not None
+    baseline = [evaluate(model, eval_corpus, length, args, seed + 2, device, measure_drift=measure_drift)
                 for length in args.eval_lengths]
     model.train()
     if device.type == "cuda":
@@ -292,7 +290,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
                            args.train_episode, args.hide_query_answers, args.recall_key_noise, noise_rng,
                            pair_noise=args.recall_pair_noise)
         optimizer.zero_grad(set_to_none=True)
-        if split_gap:
+        if measure_drift:
             logits, drift = forward_with_memory_drift(model, batch.tokens, args.train_episode)
         else:
             logits = model(batch.tokens)
@@ -314,7 +312,7 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
     training_peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
     with torch.no_grad():
         final_overlap = _address_overlap(model).item() if addressed else None
-    metrics = [evaluate(model, eval_corpus, length, args, seed + 2, device, measure_drift=split_gap)
+    metrics = [evaluate(model, eval_corpus, length, args, seed + 2, device, measure_drift=measure_drift)
                for length in args.eval_lengths]
     checkpoint = None
     if args.checkpoint_dir is not None:
@@ -372,7 +370,7 @@ def main() -> None:
     parser.add_argument("--address-separation-weight", type=float, default=0.0,
                         help="Penalize squared overlap between distinct first-layer token addresses in training")
     parser.add_argument("--memory-drift-weight", type=float,
-                        help="Penalize memory changes across the synthetic gap; 0 enables the segmented control")
+                        help="Penalize memory changes across the synthetic gap (0 measures drift without a penalty)")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
     parser.add_argument("--recall-rewrites", type=int, default=0)
     parser.add_argument("--recall-queries", type=int, default=8)
