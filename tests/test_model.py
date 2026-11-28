@@ -136,6 +136,13 @@ class ModelTests(unittest.TestCase):
         torch.testing.assert_close(fast, dense)
         torch.testing.assert_close(dense_state.layers[0].memory, fast_state.layers[0].memory)
 
+    def test_write_gate_initial_bias_controls_opening(self):
+        config = ModelConfig(54, width=16, layers=1, heads=2, write_gate="sparse", write_gate_bias=-1.0)
+        mixer = CausalLM(config, "delta").blocks[0].mixer
+        self.assertEqual(mixer.write_token.bias.item(), -1.0)
+        with self.assertRaisesRegex(ValueError, "representable"):
+            ModelConfig(54, write_gate_bias=float("nan"))
+
 
 class TrainingDataTests(unittest.TestCase):
     def test_associative_queries_have_distinct_keys_and_correct_targets(self):

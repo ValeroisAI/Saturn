@@ -24,6 +24,7 @@ class ModelConfig:
     address_width: int = 64
     value_width: int = 16
     write_gate: str = "sigmoid"
+    write_gate_bias: float = -2.0
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -38,6 +39,8 @@ class ModelConfig:
             raise ValueError("address_width and value_width must be positive")
         if self.write_gate not in ("sigmoid", "sparse"):
             raise ValueError("write_gate must be sigmoid or sparse")
+        if not math.isfinite(self.write_gate_bias) or abs(self.write_gate_bias) > torch.finfo(torch.float32).max:
+            raise ValueError("write_gate_bias must be representable in FP32")
 
 
 @dataclass(frozen=True)
@@ -158,7 +161,7 @@ class TokenMemoryMixer(nn.Module):
         self.write_token = nn.Linear(config.width, 1)
         self.write_context = nn.Linear(config.width, 1, bias=False)
         nn.init.zeros_(self.write_token.weight)
-        nn.init.constant_(self.write_token.bias, -2.0)
+        nn.init.constant_(self.write_token.bias, config.write_gate_bias)
         nn.init.zeros_(self.write_context.weight)
         self.local = nn.Conv1d(config.width, config.width, config.local_width, groups=config.width)
         self.output = nn.Linear(config.value_width, config.width)

@@ -241,8 +241,38 @@ python -m saturn.train --text train.txt --eval-text validation.txt --architectur
 
 All validation values are median bits per byte over three seeds. At 1,024-token training length, delta throughput overtook attention and delta validation loss increased. A longer training window under this small budget widened the quality gap on longer validation windows.
 
+## Address/value shape at a fixed state budget
+
+The one-layer token decoder was trained on 24 bindings, 12 rewrites, and 12 queries per episode, for 921,600 tokens per seed. The delta shapes all use a 4 KiB FP32 matrix plus 768 bytes of local state. The 32×32 and 64×16 variants each have 45,633 parameters. The 128×8 variant has 48,705. Checkpoints were evaluated on paired held-out episodes with twelve queries and half as many rewrites as initial keys.
+
+```sh
+python -m saturn.train --architectures delta memory_attention --write-gate sparse --recall-bindings 24 --recall-rewrites 12 --recall-queries 12 --hide-query-answers --length 192 --eval-lengths 192 512 --layers 1 --steps 600 --query-loss-weight 0.9 --checkpoint-dir recall-models
+python -m saturn.eval_recall --checkpoints recall-models/delta-seed7.pt recall-models/memory_attention-seed7.pt --bindings 16 32 48 64 --lengths 512 2048 --queries 12 --rewrites-per-key 0.5 --eval-batch-size 8 --eval-batches 8
+```
+
+| Active keys | Full attention | Delta 32×32 | Delta 64×16 | Delta 128×8 |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 2,145 | 2,292 | 2,300 | 1,574 |
+| 32 | 2,196 | 2,081 | 2,241 | 1,531 |
+| 48 | 2,219 | 1,730 | 2,062 | 1,457 |
+| 64 | 2,203 | 1,488 | 1,802 | 1,332 |
+
+Counts are out of 2,304 queries over three seeds at 2,048 tokens. At 64 keys, 64×16 recalled 594/996 earlier bindings and 925/963 rewritten bindings. The full-attention comparator recalled 996/996 and 862/963 in those groups. The median effective rank of projected key vectors rose from 29.7 to 40.3 to 45.6 across the delta widths. At 128×8, one training seed closed the write gate on all actual write tokens and answered 39/768 queries in the 16-key case.
+
+Adding `--stream-lengths 1000000 --stream-key-noise 0.015625` measures the same checkpoints over a noisy filler gap. With 32 active keys, the three delta shapes remembered **33/36, 24/36, and 15/36** queries in size order. At 64 keys the counts were **19/36, 26/36, and 14/36**. Each model used **4,864 bytes** of streaming state. Recall rates depended on the training seed.
+
+In the separate two-layer WikiText-2 run with 614,400 training bytes per seed, the 32×32, 64×16, and 128×8 models reached **2.7802, 2.7936, and 2.7890 bits/byte** at validation length 2,048. Median CPU rates were **109K, 109K, and 98K bytes/s**.
+
+### Starting the sparse gate farther from the clip boundary
+
+An experimental straight-through backward rule kept the clipped forward rates and passed the gradient of the stretched sigmoid through the clip. The failed 128×8 training seed still used zero rates at writes and scored 41/768 in the 16-key case. [Straight-through estimators](https://arxiv.org/abs/1308.3432)
+
+Setting `--write-gate-bias -1` when training the 128×8 model opened every labeled write position in all three runs. At 2,048 tokens, it answered **2,302/2,304** with 16 keys and **1,909/2,304** with 64 keys. This compares with 1,574/2,304 and 1,332/2,304 for the same shape with bias −2. In the noisy 64-key million-token streams, it scored **29/36**, up from 14/36. The model learns the bias from the token objective and carries the same 4,864 bytes of state.
+
+The same initialization gave **2.7906 bits/byte** at validation length 2,048 on WikiText-2. The 128×8 run with bias −2 gave 2.7890, and the 32×32 model gave 2.7802. The warm bias improved controlled recall in this sweep. The text runs did not show a corresponding quality gain.
+
 ## Next experiment
 
-Sweep key/value shapes and active key loads at fixed state size in the token decoder, then evaluate promising shapes on held-out text. Measure where the quality gap to full attention appears using distance-specific recall and matched training budgets. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Reduce early-binding interference at higher memory loads and measure how the change affects training, context scaling, and the real-text loss. Use paired recall episodes and the same state budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

@@ -292,6 +292,8 @@ def main() -> None:
     parser.add_argument("--value-width", type=int, default=16)
     parser.add_argument("--scan-chunk", type=int, default=32)
     parser.add_argument("--write-gate", choices=("sigmoid", "sparse"), default="sigmoid")
+    parser.add_argument("--write-gate-bias", type=float, default=-2.0,
+                        help="Initial bias of the delta or memory-attention write gate")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
     parser.add_argument("--recall-rewrites", type=int, default=0)
     parser.add_argument("--recall-queries", type=int, default=8)
@@ -397,6 +399,7 @@ def main() -> None:
         config = ModelConfig(
             vocab, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
             address_width=args.address_width, value_width=args.value_width, write_gate=args.write_gate,
+            write_gate_bias=args.write_gate_bias,
         )
     except ValueError as error:
         parser.error(str(error))
