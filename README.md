@@ -218,8 +218,14 @@ The trained delta model also processed a validation-text prefix up to **1,000,00
 
 Both cache paths accept `last_only=True` to project just the final token when a caller wants to generate. The CLI exposes it as `--last-logit-only`. With an 8,192-token vocabulary and a one-layer model, this reduced 4,032-token prefill from **50.8 ms to 14.2 ms** in five CPU trials. The final logits and subsequent decoding match the full projection within floating-point tolerance.
 
+## CPU delta training scan
+
+The scan batches the key/key and query/key products for all local blocks, then carries state through the triangular solves in order. It trims the zero-padded tail before projecting to logits. This trades a temporary block-local score tensor for fewer matrix operations and autograd nodes. Tests compare values and gradients with the per-block implementation for single-token, aligned, and partial blocks.
+
+In a 20-iteration CPU profile, batched matrix multiplication calls fell from **5,920 to 2,560**, with another **640** fused matrix multiply-add calls. Self CPU time in the profile went from **516 ms to 401 ms**. On WikiText-2 at training context 256, batch eight, two layers, and 300 updates per seed, medians across three seeds rose from **93,292 to 110,913 bytes/s**. Validation bits per byte at lengths 256 and 1,024 matched within about one millionth.
+
 ## Next experiment
 
-Measure where text training spends time in the delta scan, then compare shape and chunk choices at matched compute. Evaluate the best candidates on more held-out text and long recall probes with a larger working set. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Compare training at longer contexts and larger working sets. Measure where the quality gap to full attention appears, using matched compute, held-out text, and distance-specific recall. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

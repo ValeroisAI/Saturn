@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
-from .associative import delta_read_packed, delta_read_write
+from .associative import delta_read_packed, delta_scan
 from .kv_cache import AttentionCache, LayerKV
 
 
@@ -249,14 +249,7 @@ class TokenMemoryMixer(nn.Module):
                 positions = rates[0].nonzero().flatten()
                 if positions.numel() <= min(self.chunk, rates.size(1) // 2):
                     return delta_read_packed(memory, keys, values, queries, rates, positions)
-        reads = []
-        for offset in range(0, keys.size(1), self.chunk):
-            block = slice(offset, offset + self.chunk)
-            read, memory = delta_read_write(
-                memory, keys[:, block], values[:, block], queries[:, block], rates[:, block],
-            )
-            reads.append(read)
-        return torch.cat(reads, dim=1), memory
+        return delta_scan(memory, keys, values, queries, rates, self.chunk)
 
 
 class AttentionMixer(nn.Module):

@@ -3,11 +3,40 @@ import unittest
 import torch
 from torch.nn import functional as F
 
-from saturn.associative import AssociativeRecall, delta_read_packed, delta_read_write, delta_write
+from saturn.associative import AssociativeRecall, delta_read_packed, delta_read_write, delta_scan, delta_write
 from saturn.recall_benchmark import evaluate_long_stream
 
 
 class AssociativeTests(unittest.TestCase):
+    def test_batched_delta_scan_matches_ordered_blocks_and_gradients(self):
+        rng = torch.Generator().manual_seed(42)
+        for steps in (1, 8, 40, 47):
+            inputs = (
+                torch.randn(2, 7, 4, dtype=torch.float64, generator=rng),
+                F.normalize(torch.randn(2, steps, 7, dtype=torch.float64, generator=rng), dim=-1),
+                torch.randn(2, steps, 4, dtype=torch.float64, generator=rng),
+                F.normalize(torch.randn(2, steps, 7, dtype=torch.float64, generator=rng), dim=-1),
+                torch.rand(2, steps, dtype=torch.float64, generator=rng),
+            )
+            for tensor in inputs:
+                tensor.requires_grad_()
+            state, keys, values, queries, rates = inputs
+            expected = []
+            for offset in range(0, steps, 8):
+                window = slice(offset, offset + 8)
+                output, state = delta_read_write(
+                    state, keys[:, window], values[:, window], queries[:, window], rates[:, window],
+                )
+                expected.append(output)
+            expected = (torch.cat(expected, dim=1), state)
+            actual = delta_scan(*inputs, chunk=8)
+            for a, b in zip(actual, expected):
+                torch.testing.assert_close(a, b)
+            grad_actual = torch.autograd.grad(sum(t.square().sum() for t in actual), inputs)
+            grad_expected = torch.autograd.grad(sum(t.square().sum() for t in expected), inputs)
+            for a, b in zip(grad_actual, grad_expected):
+                torch.testing.assert_close(a, b)
+
     def test_packed_writes_keep_true_causal_positions(self):
         rng = torch.Generator().manual_seed(13)
         state = torch.randn(1, 8, 4, generator=rng)

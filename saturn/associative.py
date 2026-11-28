@@ -35,6 +35,40 @@ def delta_read_write(
     return queries @ state + influence @ corrections, state + transposed @ corrections
 
 
+def delta_scan(
+    state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
+) -> tuple[Tensor, Tensor]:
+    """Project block-local interactions in parallel, then carry state in order."""
+    steps = keys.size(1)
+    if steps <= chunk:
+        return delta_read_write(state, keys, values, queries, rates)
+
+    padding = (-steps) % chunk
+    if padding:
+        keys, values, queries = (F.pad(tensor, (0, 0, 0, padding)) for tensor in (keys, values, queries))
+        rates = F.pad(rates, (0, padding))
+    keys, values, queries, rates = (
+        tensor.unflatten(1, (-1, chunk)) for tensor in (keys, values, queries, rates)
+    )
+    features = torch.cat((keys, queries), dim=-2)
+    transposed = keys.transpose(-1, -2)
+    gram, influence = (features @ transposed).split(chunk, dim=-2)
+    lower = gram.tril(-1) * rates.unsqueeze(-1)
+    influence = influence.tril()
+
+    reads = []
+    for feature, value, rate, matrix, score, key_t in zip(
+        features.unbind(1), values.unbind(1), rates.unbind(1), lower.unbind(1),
+        influence.unbind(1), transposed.unbind(1),
+    ):
+        key_read, query_read = (feature @ state).split(chunk, dim=-2)
+        residual = (value - key_read) * rate.unsqueeze(-1)
+        corrections = torch.linalg.solve_triangular(matrix, residual, upper=False, unitriangular=True)
+        reads.append(torch.baddbmm(query_read, score, corrections))
+        state = torch.baddbmm(state, key_t, corrections)
+    return torch.cat(reads, dim=1)[:, :steps], state
+
+
 def delta_read_packed(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, positions: Tensor,
 ) -> tuple[Tensor, Tensor]:
