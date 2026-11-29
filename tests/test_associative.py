@@ -14,8 +14,8 @@ class AssociativeTests(unittest.TestCase):
     def test_decayed_scan_and_snapshots_match_token_updates_and_gradients(self):
         rng = torch.Generator().manual_seed(19)
         chunk = 8
-        cases = ((1, 1.0, False), (7, 32.0, False), (19, 1.0, False), (27, 256.0, False),
-                 (1, 7.0, True), (19, 1.0, True), (27, 32.0, True))
+        cases = ((1, 1.0, False), (7, 32.0, False), (19, 1.0, False), (27, 256.0, False), (37, 1.0, False),
+                 (1, 7.0, True), (19, 1.0, True), (27, 32.0, True), (37, 1.0, True))
         for steps, half_life, decay_on_write in cases:
             with self.subTest(steps=steps, half_life=half_life, decay_on_write=decay_on_write):
                 def draw(*shape):

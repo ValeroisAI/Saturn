@@ -367,6 +367,10 @@ class TokenMemoryMixer(nn.Module):
                 if active <= 3 * steps // 8:
                     return delta_read_grouped(memory, keys, values, queries, rates, positions, self.chunk,
                                               write_half_life=self.delta_half_life)
+            if self.decay_on_write and rates.numel() == 1:
+                # The preceding idle check established that this token writes.
+                return delta_scan(memory, keys, values, queries, rates, self.chunk,
+                                  half_life=self.delta_half_life)
         return delta_scan(memory, keys, values, queries, rates, self.chunk,
                           half_life=self.delta_half_life, decay_on_write=self.decay_on_write)
 

@@ -96,6 +96,15 @@ def _delta_scan_blocks(
     positions: tuple[int, ...], half_life: float | None, decay_on_write: bool,
 ) -> tuple[Tensor, Tensor, tuple[Tensor, ...]]:
     steps = keys.size(1)
+    if half_life is not None and steps / half_life <= _MAX_DECAY_BLOCK:
+        # Use one unit of normalization for the whole span when its inverse is bounded.
+        powers = _block_decay(rates, half_life, decay_on_write)
+        reads, final, snapshots = _delta_scan_blocks(
+            state, keys, values / powers.unsqueeze(-1), queries, rates, chunk, positions, None, False,
+        )
+        scaled = tuple(snapshot * powers[:, position - 1, None, None]
+                       for position, snapshot in zip(positions, snapshots))
+        return reads * powers.unsqueeze(-1), final * powers[:, -1, None, None], scaled
 
     padding = (-steps) % chunk
     if padding:

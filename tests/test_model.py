@@ -171,14 +171,16 @@ class ModelTests(unittest.TestCase):
                                  address_width=8, value_width=4, write_gate="sparse",
                                  write_gate_bias=-1, delta_half_life=12, delta_decay=decay)
             model = CausalLM(config, "delta").eval()
-            prefix, state = model.stream(self.tokens[:, :5])
-            chunk, updated = model.stream(self.tokens[:, 5:52], state)
-            torch.testing.assert_close(torch.cat((prefix, chunk), dim=1), model(self.tokens[:, :52]),
+            tokens = self.tokens[:1]
+            prefix, state = model.stream(tokens[:, :5])
+            step, state = model.stream(tokens[:, 5:6], state)
+            chunk, updated = model.stream(tokens[:, 6:52], state)
+            torch.testing.assert_close(torch.cat((prefix, step, chunk), dim=1), model(tokens[:, :52]),
                                        rtol=1e-5, atol=1e-6)
             model.blocks[0].mixer.write_token.bias.fill_(-20)
             original = updated.layers[0].memory
             self.assertGreater(original.abs().sum().item(), 0)
-            _, aged = model.stream(self.tokens[:, 52:64], updated)
+            _, aged = model.stream(tokens[:, 52:64], updated)
             torch.testing.assert_close(aged.layers[0].memory, original * retention)
             self.assertEqual(aged.tensor_bytes, updated.tensor_bytes)
     @torch.inference_mode()

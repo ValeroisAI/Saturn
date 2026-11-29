@@ -510,8 +510,16 @@ On the seed-19 text checkpoint, enabling the 1,024-write half-life reduced last-
 python -m saturn.model_benchmark --checkpoint delta-models/delta-seed19.pt --input-text validation.txt --teacher-forced --delta-half-life 1024 --delta-decay writes --lengths 1000000
 ```
 
+### Reducing the cost of decay
+
+When the span contains at most 32 half-lives, the scan normalizes the payloads once for the span and reuses the ordinary blocked delta solve. Matrix carry, reads and snapshots return to physical scale at the relevant positions. Longer spans use block-local normalization to bound the inverse decay. A batch-one sparse decode can also reuse the confirmed write-gate result.
+
+In a 512-token scan microbenchmark, the span normalization reduced CPU time from 794 to 690 µs. In paired one-million-token runs with the same three text checkpoints and a half-life of 1,024 writes, median prefill rose from 175,598 to 189,001 bytes/s and median decode fell from 472 to 447 µs. Continuous loss agreed to eight decimal places at 2.59648862 bits/byte. Scoring throughput rose from 140,815 to 147,911 bytes/s.
+
+The matched 64-write training recipe improved from 105,425 to 109,223 bytes/s with the same median 2,048-byte loss to six decimals. Rerunning the nine held-out synthetic streams at a half-life of 1,024 writes gave 212/216 again, with zero relative gap drift in every stream.
+
 ## Next experiment
 
-Profile the decay scan overhead, then compare a smooth decay driven by write strength with binary active-write decay at the same state budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Compare a smooth decay driven by write strength with binary active-write decay at the same state budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
