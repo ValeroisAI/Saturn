@@ -415,8 +415,14 @@ Three training seeds used the same 600-step recipe with memory drift weight 0.3 
 
 All six margin trials per gap had zero relative matrix drift. For the dense random-pair stream on one CPU thread, median gap and query time fell from 3.562 s to 2.033 s. The trained gate lets the sparse scan skip writes across the gap. Both variants kept 4,864 bytes of stream state. Median training throughput was 125,494 tokens/s with the margin, compared with 129,324 tokens/s for the gap write penalty alone. The remaining three dense-pair errors were on earlier, original bindings.
 
+### Higher binding and rewrite loads
+
+Both recipes used 64 bindings, 48 queries, length 768, batch four and 300 steps. Each run saw 921,600 training tokens and 57,600 supervised queries. Training with 128 rewrites instead of 32 raised short-context recall at a test load of 256 rewrites from 3,331/3,456 to 3,371/3,456. Earlier-binding recall changed from 214/252 to 222/252. At one million tokens, with 256 rewrites and an unmarked random pair in every gap slot, both recipes answered 142/144 and had zero relative gap drift.
+
+The synthetic sampler now groups rewrites by address and computes value offsets with cumulative sums. RNG states and all episode tensors matched the sequential implementation in 70 paired checks. At batch four, 64 bindings and 128 rewrites, median episode generation fell from 2.39 ms to 0.171 ms. The matched higher-load training recipe rose from 145,185 to 161,583 tokens/s with identical parameters for each of the three trained checkpoints.
+
 ## Next experiment
 
-Measure recall at higher binding and rewrite loads once gap writes are suppressed. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Use the zero-drift synthetic model as the controlled recall baseline and measure a bounded, input-dependent local mixer on held-out WikiText-2 bytes. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

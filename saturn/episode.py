@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import torch
 from torch import Tensor
+from torch import Tensor
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,34 @@ def _require_int(name: str, value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer")
     return value
+
+
+def _rewrite_values(initial: Tensor, slots: Tensor, offsets: Tensor, value_count: int) -> Tensor:
+    steps = slots.size(1)
+    if steps == 1:
+        return (initial.gather(1, slots) + offsets).remainder(value_count)
+    if (steps + 1) * (value_count - 1) > torch.iinfo(torch.int64).max:
+        # Keep the per-write reduction when an unreduced prefix sum can overflow.
+        current = initial.clone()
+        values = torch.empty_like(offsets)
+        for step in range(steps):
+            column = slots[:, step:step + 1]
+            new_value = (current.gather(1, column) + offsets[:, step:step + 1]).remainder(value_count)
+            current.scatter_(1, column, new_value)
+            values[:, step:step + 1] = new_value
+        return values
+
+    # Sort by address while retaining chronological order within each address.
+    by_slot = slots.argsort(dim=1, stable=True)
+    grouped_slots = slots.gather(1, by_slot)
+    grouped_offsets = offsets.gather(1, by_slot)
+    prefix = grouped_offsets.cumsum(dim=1)
+    starts = torch.ones_like(grouped_slots, dtype=torch.bool)
+    starts[:, 1:] = grouped_slots[:, 1:] != grouped_slots[:, :-1]
+    # Positive offsets make the baseline monotonically increasing across groups.
+    baseline = torch.where(starts, prefix - grouped_offsets, 0).cummax(dim=1).values
+    grouped_values = (initial.gather(1, grouped_slots) + prefix - baseline).remainder(value_count)
+    return torch.empty_like(grouped_values).scatter_(1, by_slot, grouped_values)
 
 
 def make_episode(
@@ -70,7 +99,6 @@ def make_episode(
         value_count, (batch_size, bindings), generator=rng, dtype=torch.int64
     )
 
-    current_values = initial_values.clone()
     last_write_idx = (
         torch.arange(bindings, dtype=torch.int64)
         .unsqueeze(0)
@@ -86,15 +114,9 @@ def make_episode(
         value_offsets = torch.randint(
             1, value_count, (batch_size, rewrites), generator=rng, dtype=torch.int64
         )
-        rewrite_values = torch.empty((batch_size, rewrites), dtype=torch.int64)
-
-        for step in range(rewrites):
-            slot = rewrite_slots[:, step : step + 1]
-            prev_val = current_values.gather(1, slot)
-            new_val = (prev_val + value_offsets[:, step : step + 1]) % value_count
-            current_values.scatter_(1, slot, new_val)
-            last_write_idx.scatter_(1, slot, torch.full_like(slot, bindings + step))
-            rewrite_values[:, step : step + 1] = new_val
+        rewrite_values = _rewrite_values(initial_values, rewrite_slots, value_offsets, value_count)
+        positions = torch.arange(bindings, bindings + rewrites, dtype=torch.int64).expand_as(rewrite_slots)
+        last_write_idx.scatter_reduce_(1, rewrite_slots, positions, reduce="amax")
 
         write_keys = torch.cat((initial_keys, rewrite_keys), dim=1)
         write_values = torch.cat((initial_values, rewrite_values), dim=1)
@@ -106,8 +128,8 @@ def make_episode(
         batch_size, bindings, generator=rng, dtype=torch.float64
     ).argsort(dim=1)[:, :queries]
     query_keys = initial_keys.gather(1, query_slots)
-    answers = current_values.gather(1, query_slots)
     answer_write_indices = last_write_idx.gather(1, query_slots)
+    answers = write_values.gather(1, answer_write_indices)
 
     return Episode(
         write_keys=write_keys,

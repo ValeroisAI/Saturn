@@ -112,6 +112,23 @@ class EpisodeTests(unittest.TestCase):
         self._assert_episode_invariants(ep, 2, 1, 10, 1, 4, 2)
         self.assertTrue((ep.answer_write_indices == 10).all())
 
+    def test_large_rewrite_modulus_keeps_each_ordered_update(self):
+        value_count = 2**61
+        rng = torch.Generator().manual_seed(32)
+        episode = make_episode(2, 1, 12, 1, rng, key_count=4, value_count=value_count)
+        reference = torch.Generator().manual_seed(32)
+        torch.rand(2, 4, generator=reference, dtype=torch.float64)
+        initial = torch.randint(value_count, (2, 1), generator=reference)
+        torch.randint(1, (2, 12), generator=reference)
+        offsets = torch.randint(1, value_count, (2, 12), generator=reference)
+        for row, start, changes in zip(episode.write_values.tolist(), initial.tolist(), offsets.tolist()):
+            value = start[0]
+            expected = [value]
+            for offset in changes:
+                value = (value + offset) % value_count
+                expected.append(value)
+            self.assertEqual(row, expected)
+
     def test_invalid_arguments_raise_clear_errors(self):
         rng = torch.Generator().manual_seed(1)
         invalid_calls = [
