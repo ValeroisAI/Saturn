@@ -3,8 +3,11 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import torch
+from torch.nn import functional as F
 
+from saturn.kv_cache import window_attention
 from saturn.model import CausalLM, ModelConfig
+from saturn.model_benchmark import measure
 
 
 class KVCacheTests(unittest.TestCase):
@@ -13,6 +16,68 @@ class KVCacheTests(unittest.TestCase):
         self.config = ModelConfig(86, width=16, layers=2, heads=2, max_context=97,
                                   address_width=12, value_width=5)
         self.tokens = torch.randint(86, (2, 97))
+
+    def test_window_attention_matches_dense_mask_and_gradients(self):
+        for prior, steps, window in ((0, 7, 1), (5, 1, 4), (5, 35, 6), (0, 79, 71), (19, 9, 97)):
+            with self.subTest(prior=prior, steps=steps, window=window):
+                q = torch.randn(2, 2, steps, 5, dtype=torch.float64, requires_grad=True)
+                k = torch.randn(2, 2, prior + steps, 5, dtype=torch.float64, requires_grad=True)
+                v = torch.randn(2, 2, prior + steps, 3, dtype=torch.float64, requires_grad=True)
+                distance = torch.arange(prior, prior + steps)[:, None] - torch.arange(prior + steps)
+                expected = F.scaled_dot_product_attention(q, k, v,
+                                                          attn_mask=(distance >= 0) & (distance < window))
+                actual = window_attention(q, k, v, window)
+                torch.testing.assert_close(actual, expected)
+                for a, b in zip(torch.autograd.grad(actual.square().sum(), (q, k, v)),
+                                torch.autograd.grad(expected.square().sum(), (q, k, v))):
+                    torch.testing.assert_close(a, b)
+
+    @torch.inference_mode()
+    def test_window_cache_matches_full_logits_and_retains_only_live_tail(self):
+        for architecture in ("attention", "memory_attention"):
+            for window in (1, 16, 97):
+                with self.subTest(architecture=architecture, window=window):
+                    config = replace(self.config, attention_window=window)
+                    model = CausalLM(config, architecture).eval()
+                    cache = model.start_cache(97, compact_values=architecture == "memory_attention")
+                    outputs = []
+                    for chunk in self.tokens.split((1, 31, 6, 1, 16, 41, 1), dim=1):
+                        outputs.append(model.stream_cached(chunk, cache))
+                        keep = min(window - 1, cache.position)
+                        for layer in cache._layers:
+                            for tensor in (layer.keys, layer.values):
+                                self.assertEqual(tensor.size(2), keep)
+                                self.assertEqual(tensor.untyped_storage().nbytes(),
+                                                 tensor.numel() * tensor.element_size())
+                    torch.testing.assert_close(torch.cat(outputs, dim=1), model(self.tokens),
+                                               rtol=1e-5, atol=1e-6)
+                    old_slots = 32 if architecture == "attention" else 18
+                    history = 0 if architecture == "attention" else 3 * config.width
+                    self.assertEqual(cache.tensor_bytes, 2 * 2 * 4 * ((window - 1) * old_slots + history))
+
+    def test_failed_window_append_retries_without_overwriting_old_keys(self):
+        model = CausalLM(replace(self.config, attention_window=4), "memory_attention").eval()
+        cache = model.start_cache(97, compact_values=True)
+        model.stream_cached(self.tokens[:, :17], cache)
+        before = cache._layers
+        old_keys = tuple(layer.keys.clone() for layer in before)
+        with patch.object(model.blocks[1], "forward_cached", side_effect=RuntimeError("injected")):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                model.stream_cached(self.tokens[:, 80:86], cache)
+        self.assertIs(cache._layers, before)
+        self.assertEqual(cache.position, 17)
+        for layer, old in zip(before, old_keys):
+            torch.testing.assert_close(layer.keys, old)
+        actual = model.stream_cached(self.tokens[:, 17:], cache)
+        with torch.inference_mode():
+            torch.testing.assert_close(actual, model(self.tokens)[:, 17:], rtol=1e-5, atol=1e-6)
+
+    def test_generation_benchmark_allows_window_to_fill_during_decode(self):
+        model = CausalLM(replace(self.config, attention_window=16), "memory_attention").eval()
+        report = measure(model, 4, None, 3, 42, compact_values=True)
+        self.assertEqual(report["total_tokens"], 4)
+        self.assertEqual(report["prefill_tokens"], 1)
+        self.assertEqual(report["persistent_state_tensor_bytes"], 2 * 4 * (4 * (13 + 5) + 3 * 16))
 
     @torch.inference_mode()
     def test_chunked_attention_matches_full_logits_across_positions(self):

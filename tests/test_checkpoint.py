@@ -42,6 +42,10 @@ class CheckpointTests(unittest.TestCase):
                 ModelConfig(48, width=16, layers=2, heads=2, max_context=64),
             ),
             (
+                "memory_attention",
+                ModelConfig(48, width=16, layers=2, heads=2, max_context=64, attention_window=16),
+            ),
+            (
                 "delta",
                 ModelConfig(48, width=16, layers=2, heads=2, max_context=64, local_mixer="gated"),
             ),

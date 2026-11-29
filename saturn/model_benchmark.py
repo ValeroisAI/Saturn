@@ -75,7 +75,7 @@ def measure(
     prefix = length - decode_steps
     config = model.config
     cached = model.architecture in ("attention", "memory_attention")
-    chunk = chunk if chunk is not None else (prefix if cached else 512)
+    chunk = chunk if chunk is not None else (prefix if cached and config.attention_window is None else 512)
     if prompt is None:
         rng = torch.Generator().manual_seed(seed)
         prompt = torch.randint(config.vocab_size, (1, prefix), generator=rng)
@@ -112,7 +112,9 @@ def measure(
         next_token = logits.argmax(dim=-1)
         _sync(device)
         step_times.append((time.perf_counter_ns() - start) / 1000)
-    if state.position != length or state.tensor_bytes != prefill_state_bytes:
+    if state.position != length or (
+        model.config.attention_window is None and state.tensor_bytes != prefill_state_bytes
+    ):
         raise RuntimeError("stream state has inconsistent position or size")
 
     return {
@@ -135,7 +137,7 @@ def measure(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lengths", type=int, nargs="+")
-    parser.add_argument("--chunk", type=int, help="Prefill chunk size, defaults to 512 or one cached attention call")
+    parser.add_argument("--chunk", type=int, help="Chunk size, defaults to 512 or one full-attention prefill call")
     parser.add_argument("--decode-steps", type=int, default=128)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--width", type=int, default=64)
@@ -154,6 +156,7 @@ def main() -> None:
     parser.add_argument("--scan-chunk", type=int, default=32)
     parser.add_argument("--write-gate", choices=("sigmoid", "sparse"))
     parser.add_argument("--write-gate-combine", choices=("sum", "product"))
+    parser.add_argument("--attention-window", type=int)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
@@ -174,6 +177,8 @@ def main() -> None:
                 parser.error("write-gate does not match the checkpoint")
             if args.write_gate_combine is not None and args.write_gate_combine != model.config.write_gate_combine:
                 parser.error("write-gate-combine does not match the checkpoint")
+            if args.attention_window is not None and args.attention_window != model.config.attention_window:
+                parser.error("attention-window does not match the checkpoint")
         else:
             architecture = args.architecture or "reflex"
             gate = args.write_gate or "sigmoid"
@@ -185,19 +190,20 @@ def main() -> None:
             config = ModelConfig(
                 256, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
                 address_width=args.address_width, value_width=args.value_width, write_gate=gate,
-                write_gate_combine=combine,
+                write_gate_combine=combine, attention_window=args.attention_window,
             )
             model = CausalLM(config, architecture).to(args.device).eval()
     except (OSError, ValueError, TypeError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
         parser.error(str(error))
     args.architecture, args.write_gate = model.architecture, model.config.write_gate
     args.write_gate_combine = model.config.write_gate_combine
+    args.attention_window = model.config.attention_window
     cached = model.architecture in ("attention", "memory_attention")
     if args.compact_values and model.architecture != "memory_attention":
         parser.error("compact-values requires memory_attention")
     minimum = 1 if args.teacher_forced else args.decode_steps + 1
     if args.lengths is None:
-        defaults = [512, 4096, 16384] if cached else [4096, 256000, MAX_CONTEXT]
+        defaults = [512, 4096, 16384] if cached and args.attention_window is None else [4096, 256000, MAX_CONTEXT]
         args.lengths = [length for length in defaults if minimum <= length <= model.config.max_context]
     if not args.lengths or any(not minimum <= length <= model.config.max_context for length in args.lengths):
         parser.error(f"lengths must be within {minimum}..{model.config.max_context}")

@@ -1,7 +1,7 @@
 """Small causal models for comparing recurrent mixing with full attention."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor, nn
@@ -9,7 +9,7 @@ from torch.nn import functional as F
 
 from . import MAX_CONTEXT
 from .associative import delta_read_grouped, delta_read_packed, delta_scan, delta_scan_with_snapshots
-from .kv_cache import AttentionCache, LayerKV
+from .kv_cache import AttentionCache, LayerKV, window_attention
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class ModelConfig:
     write_gate_bias: float = -2.0
     write_gate_combine: str = "sum"
     local_mixer: str = "static"
+    attention_window: int | None = None
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -45,6 +46,10 @@ class ModelConfig:
             raise ValueError("write_gate_combine must be sum or product")
         if self.local_mixer not in ("static", "gated"):
             raise ValueError("local_mixer must be static or gated")
+        if self.attention_window is not None and (
+            type(self.attention_window) is not int or not 1 <= self.attention_window <= self.max_context
+        ):
+            raise ValueError("attention_window must be an integer within the model context")
         if not math.isfinite(self.write_gate_bias) or abs(self.write_gate_bias) > torch.finfo(torch.float32).max:
             raise ValueError("write_gate_bias must be representable in FP32")
 
@@ -191,6 +196,7 @@ class TokenMemoryMixer(nn.Module):
     def __init__(self, config: ModelConfig, *, attention: bool):
         super().__init__()
         self.attention = attention
+        self.attention_window = config.attention_window
         self.chunk = config.scan_chunk
         self.sparse_gate = config.write_gate == "sparse" and not attention
         self.product_gate = config.write_gate_combine == "product"
@@ -297,7 +303,10 @@ class TokenMemoryMixer(nn.Module):
         keys, queries, payload, gate, local, tail = self._features(x, None if state is None else state.local)
         if self.attention:
             q, k, v = self._attention_inputs(queries, keys, payload, gate, 0)
-            reads = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=12.0)
+            if self.attention_window is None:
+                reads = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=12.0)
+            else:
+                reads = window_attention(q, k, v, self.attention_window, scale=12.0)
             return local + self.output(reads.squeeze(1)[..., :payload.size(-1)]), None
 
         inputs = self._delta_inputs(keys, queries, payload, gate, state)
@@ -346,6 +355,7 @@ class AttentionMixer(nn.Module):
         self.input = nn.Linear(config.width, 3 * config.width)
         self.output = nn.Linear(config.width, config.width)
         self.heads = config.heads
+        self.attention_window = config.attention_window
         head_width = config.width // config.heads
         freq = 10000 ** (-torch.arange(0, head_width, 2, dtype=torch.float32) / head_width)
         self.register_buffer("frequency", freq, persistent=False)
@@ -363,7 +373,11 @@ class AttentionMixer(nn.Module):
 
     def forward(self, x: Tensor, state: None) -> tuple[Tensor, None]:
         q, k, v = self._project(x, 0)
-        return self._out(F.scaled_dot_product_attention(q, k, v, is_causal=True), x), None
+        if self.attention_window is None:
+            reads = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            reads = window_attention(q, k, v, self.attention_window)
+        return self._out(reads, x), None
 
     def forward_cached(self, x: Tensor, cache: LayerKV, position: int) -> tuple[Tensor, None]:
         q, k, v = self._project(x, position)
@@ -418,6 +432,8 @@ class CausalLM(nn.Module):
         }
         if config.local_mixer == "gated" and architecture not in ("delta", "memory_attention"):
             raise ValueError("the gated local mixer requires delta or memory_attention")
+        if config.attention_window is not None and architecture not in ("attention", "memory_attention"):
+            raise ValueError("attention_window requires attention or memory_attention")
         self.config = config
         self.architecture = architecture
         self.embedding = nn.Embedding(config.vocab_size, config.width)
@@ -458,7 +474,8 @@ class CausalLM(nn.Module):
             raise ValueError(f"cache capacity must be within 1..{self.config.max_context:,}")
         if compact_values and self.architecture != "memory_attention":
             raise ValueError("compact values require the shared memory-feature attention model")
-        return AttentionCache(self, capacity, len(self.blocks), compact_values=compact_values)
+        return AttentionCache(self, capacity, len(self.blocks), compact_values=compact_values,
+                              window=self.config.attention_window)
 
     @torch.inference_mode()
     def stream_cached(self, tokens: Tensor, cache: AttentionCache, *, last_only: bool = False) -> Tensor:
@@ -473,14 +490,19 @@ class CausalLM(nn.Module):
         if cache._batch_size is not None and tokens.size(0) != cache._batch_size:
             raise ValueError("cache batch size changed; start a new cache")
         x = self.embedding(tokens)
+        layers = cache._layers
+        if self.config.attention_window is not None:
+            # Stage replacement tails so a failed append leaves the previous windows intact.
+            layers = tuple(replace(layer) for layer in layers)
         histories = []
-        for block, layer in zip(self.blocks, cache._layers):
+        for block, layer in zip(self.blocks, layers):
             x, history = block.forward_cached(x, layer, cache.position)
             histories.append(history)
         logits = self._logits(x, last_only)
         # Commit the local histories and cursor only after all layers succeed.
-        for layer, history in zip(cache._layers, histories):
+        for layer, history in zip(layers, histories):
             layer.history = history
+        cache._layers = layers
         cache._position = end
         cache._batch_size = tokens.size(0)
         return logits

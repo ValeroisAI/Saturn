@@ -444,8 +444,28 @@ The benchmark can score next bytes directly on a contiguous file. The file must 
 python -m saturn.model_benchmark --checkpoint gated-models/delta-seed19.pt --input-text validation.txt --teacher-forced --lengths 2048 1000000 --chunk 512
 ```
 
+### Fixed-window attention at a comparable state budget
+
+`--attention-window 14` limits each attention query to itself and the preceding 13 projected slots. Training packs overlapping query blocks and key spans. Streaming retains only the projected tail between chunks. With `--compact-values`, the cache stores the actual value width and pads only for attention kernels that benefit from equal head dimensions. A failed append leaves the previous cache available for retry.
+
+The shared-feature attention variants used the same two-layer width, byte splits, 1,024,000 training bytes per seed and three seeds as the four-tap delta comparator. The following CPU results are medians. Training used four threads. Continuous scoring and generation used one thread and 512-token chunks.
+
+| Mixer | State bytes | 2,048-byte window bits/byte | Continuous 1M bits/byte | Train bytes/s | Prefill bytes/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Delta, four taps | 9,728 | 2.6069 | 2.65574 | 109,762 | 170,519 |
+| Attention, 14 slots | 9,960 | 2.6079 | 2.60055 | 125,970 | 204,535 |
+| Attention, 16 slots | 11,256 | 2.6089 | 2.60322 | 127,180 | 207,747 |
+| Attention, 64 slots | 42,360 | 2.5935 | 2.59598 | 119,763 | 184,145 |
+
+The 14-slot window stayed within 2.4% of the delta state budget and had lower continuous loss. Its original median greedy decode time was 553 µs, compared with 437 µs for delta. Padding only the transient CPU values for a single query reduced time from 545 µs to 503 µs in a paired check on one 14-slot checkpoint.
+
+```sh
+python -m saturn.train --text train.txt --eval-text validation.txt --architectures memory_attention --attention-window 14 --length 256 --eval-lengths 256 1024 2048 --batch-size 8 --eval-batches 16 --steps 500 --checkpoint-dir window-14
+python -m saturn.model_benchmark --checkpoint window-14/memory_attention-seed19.pt --input-text validation.txt --teacher-forced --compact-values --lengths 1000000
+```
+
 ## Next experiment
 
-Compare the real-text results to a short causal attention window at a similar fixed state budget. This tests how much local content-based token selection accounts for the gap to full attention. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Measure whether the continuous delta loss comes from stale recurrent state by varying how long the delta matrix is carried. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
