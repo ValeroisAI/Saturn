@@ -518,8 +518,12 @@ In a 512-token scan microbenchmark, the span normalization reduced CPU time from
 
 The matched 64-write training recipe improved from 105,425 to 109,223 bytes/s with the same median 2,048-byte loss to six decimals. Rerunning the nine held-out synthetic streams at a half-life of 1,024 writes gave 212/216 again, with zero relative gap drift in every stream.
 
+### Proportional decay pilot
+
+An offline pilot advanced decay by the sum of write strengths, so a weak write contributed less aging than a strong one. On the first 131,072 validation bytes, the best frozen setting among 2, 4, 8, 16, 32, 64, 128 and 256 was a half-life of 4 units of write strength. Its median was 2.61405 bits/byte versus 2.61359 for the 64-write binary rule. After three matched training runs, the proportional pilot reached a median 2.59675 bits/byte over one million bytes. The trained binary rule had reached 2.58111. The pilot used a scratch scan override.
+
 ## Next experiment
 
-Compare a smooth decay driven by write strength with binary active-write decay at the same state budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Train with longer byte windows at a fixed token and optimizer-step budget, then check continuous loss and throughput for the strongest decay settings. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
