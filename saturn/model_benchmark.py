@@ -6,7 +6,7 @@ import math
 import pickle
 import statistics
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import torch
@@ -157,6 +157,7 @@ def main() -> None:
     parser.add_argument("--write-gate", choices=("sigmoid", "sparse"))
     parser.add_argument("--write-gate-combine", choices=("sum", "product"))
     parser.add_argument("--attention-window", type=int)
+    parser.add_argument("--delta-half-life", type=float, help="Override the delta matrix half-life for evaluation")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
@@ -179,6 +180,11 @@ def main() -> None:
                 parser.error("write-gate-combine does not match the checkpoint")
             if args.attention_window is not None and args.attention_window != model.config.attention_window:
                 parser.error("attention-window does not match the checkpoint")
+            if args.delta_half_life is not None and args.delta_half_life != model.config.delta_half_life:
+                config = replace(model.config, delta_half_life=args.delta_half_life)
+                adapted = CausalLM(config, model.architecture).to(args.device, dtype=model.embedding.weight.dtype)
+                adapted.load_state_dict(model.state_dict())
+                model = adapted.eval()
         else:
             architecture = args.architecture or "reflex"
             gate = args.write_gate or "sigmoid"
@@ -191,6 +197,7 @@ def main() -> None:
                 256, args.width, args.layers, args.heads, scan_chunk=args.scan_chunk,
                 address_width=args.address_width, value_width=args.value_width, write_gate=gate,
                 write_gate_combine=combine, attention_window=args.attention_window,
+                delta_half_life=args.delta_half_life,
             )
             model = CausalLM(config, architecture).to(args.device).eval()
     except (OSError, ValueError, TypeError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
@@ -198,6 +205,7 @@ def main() -> None:
     args.architecture, args.write_gate = model.architecture, model.config.write_gate
     args.write_gate_combine = model.config.write_gate_combine
     args.attention_window = model.config.attention_window
+    args.delta_half_life = model.config.delta_half_life
     cached = model.architecture in ("attention", "memory_attention")
     if args.compact_values and model.architecture != "memory_attention":
         parser.error("compact-values requires memory_attention")

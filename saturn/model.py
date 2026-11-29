@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
-from .associative import delta_read_grouped, delta_read_packed, delta_scan, delta_scan_with_snapshots
+from .associative import decay_powers, delta_read_grouped, delta_read_packed, delta_scan, delta_scan_with_snapshots
 from .kv_cache import AttentionCache, LayerKV, window_attention
 
 
@@ -28,6 +28,7 @@ class ModelConfig:
     write_gate_combine: str = "sum"
     local_mixer: str = "static"
     attention_window: int | None = None
+    delta_half_life: float | None = None
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -50,6 +51,10 @@ class ModelConfig:
             type(self.attention_window) is not int or not 1 <= self.attention_window <= self.max_context
         ):
             raise ValueError("attention_window must be an integer within the model context")
+        if self.delta_half_life is not None and (
+            not math.isfinite(self.delta_half_life) or self.delta_half_life < 1
+        ):
+            raise ValueError("delta_half_life must be at least one token and finite")
         if not math.isfinite(self.write_gate_bias) or abs(self.write_gate_bias) > torch.finfo(torch.float32).max:
             raise ValueError("write_gate_bias must be representable in FP32")
 
@@ -197,6 +202,7 @@ class TokenMemoryMixer(nn.Module):
         super().__init__()
         self.attention = attention
         self.attention_window = config.attention_window
+        self.delta_half_life = config.delta_half_life
         self.chunk = config.scan_chunk
         self.sparse_gate = config.write_gate == "sparse" and not attention
         self.product_gate = config.write_gate_combine == "product"
@@ -319,7 +325,9 @@ class TokenMemoryMixer(nn.Module):
     ) -> tuple[Tensor, tuple[Tensor, ...]]:
         keys, queries, payload, gate, local, _ = self._features(x, None)
         inputs = self._delta_inputs(keys, queries, payload, gate, None)
-        reads, snapshots = delta_scan_with_snapshots(*inputs, self.chunk, positions)
+        reads, snapshots = delta_scan_with_snapshots(
+            *inputs, self.chunk, positions, half_life=self.delta_half_life,
+        )
         return local + self.output(reads.to(local.dtype)), snapshots
 
     def _delta_inputs(
@@ -337,8 +345,12 @@ class TokenMemoryMixer(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         if self.sparse_gate and rates.device.type == "cpu" and not torch.is_grad_enabled():
             if not rates.any():
-                return queries @ memory, memory
-            if rates.size(0) == 1 and rates.size(1) >= self.chunk:
+                reads = queries @ memory
+                if self.delta_half_life is None:
+                    return reads, memory
+                powers = decay_powers(keys.size(1), keys, self.delta_half_life)
+                return reads * powers[:, None], memory * powers[-1]
+            if self.delta_half_life is None and rates.size(0) == 1 and rates.size(1) >= self.chunk:
                 positions = rates[0].nonzero().flatten()
                 active, steps = positions.numel(), rates.size(1)
                 if active <= min(self.chunk, steps // 2):
@@ -346,7 +358,7 @@ class TokenMemoryMixer(nn.Module):
                 # Dense BLAS wins at higher write densities on the CPU.
                 if active <= 3 * steps // 8:
                     return delta_read_grouped(memory, keys, values, queries, rates, positions, self.chunk)
-        return delta_scan(memory, keys, values, queries, rates, self.chunk)
+        return delta_scan(memory, keys, values, queries, rates, self.chunk, half_life=self.delta_half_life)
 
 
 class AttentionMixer(nn.Module):
@@ -440,6 +452,8 @@ class CausalLM(nn.Module):
             raise ValueError("the gated local mixer requires delta or memory_attention")
         if config.attention_window is not None and architecture not in ("attention", "memory_attention"):
             raise ValueError("attention_window requires attention or memory_attention")
+        if config.delta_half_life is not None and architecture != "delta":
+            raise ValueError("delta_half_life requires the delta architecture")
         self.config = config
         self.architecture = architecture
         self.embedding = nn.Embedding(config.vocab_size, config.width)

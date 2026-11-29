@@ -47,7 +47,8 @@ class CheckpointTests(unittest.TestCase):
             ),
             (
                 "delta",
-                ModelConfig(48, width=16, layers=2, heads=2, max_context=64, local_mixer="gated"),
+                ModelConfig(48, width=16, layers=2, heads=2, max_context=64,
+                            local_mixer="gated", delta_half_life=32),
             ),
         ]
         for architecture, config in configs:

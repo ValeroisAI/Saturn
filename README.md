@@ -472,8 +472,20 @@ We rescored the same one-million-byte prefix with the three four-tap delta check
 
 When generation needs only the last logit in a chunk, the final layer now applies its feed-forward network at that position after completing the mixer and state update. In a paired CPU run over the same validation prefix to one million total tokens, delta prefill rose from 170,949 to 197,996 bytes/s. The 14-slot window rose from 203,656 to 243,380 bytes/s. Repeated 131,072-token runs showed the same direction. The tests check the last logits and subsequent chunks against the all-logit path.
 
+### Fixed delta half-life
+
+`--delta-half-life 64` ages the previous matrix before each write or read. The scan divides the state and payloads by the cumulative decay within each block, reuses the delta triangular solve, and rescales reads and carried state. A partial block uses its actual length when carrying the matrix. In an idle span the old state and its reads decay directly. Tests compare outputs, intermediate states and gradients with one-token updates.
+
+A sweep on the first 131,072 validation bytes selected 64 tokens from 16, 32, 64, 128, 256, 512 and 1,024. On the first continuous one million bytes, a frozen-checkpoint override reduced median loss from 2.65574 to 2.58332 bits/byte. The median on positions after the tuning prefix was 2.57875. Three models trained with the half-life reached 2.58420 bits/byte on one million bytes and trained at a median 107,372 bytes/s. Both decay trials carried 9,728 bytes of stream state.
+
+In the paired one-million-token synthetic test with 64 bindings, 256 rewrites and dense random pairs, adding the 64-token half-life to the recall checkpoints reduced accuracy from 142/144 to 11/144. With a closed write gate, fixed per-token decay still removes the stored bindings over the long idle gap.
+
+```sh
+python -m saturn.model_benchmark --checkpoint delta-models/delta-seed19.pt --input-text validation.txt --teacher-forced --delta-half-life 64 --lengths 1000000
+```
+
 ## Next experiment
 
-Compare gradual delta decay with the reset ablation on held-out bytes, then measure its effect on long synthetic recall. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Age the delta matrix on active writes and compare the text gain and long-gap retention against fixed per-token decay. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

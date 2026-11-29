@@ -37,18 +37,31 @@ def delta_read_write(
 
 def delta_scan(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
+    *, half_life: float | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Project block-local interactions in parallel, then carry state in order."""
     steps = keys.size(1)
     if steps <= chunk:
+        if half_life is not None:
+            if steps == 1:
+                return delta_read_write(state * 2 ** (-1 / half_life), keys, values, queries, rates)
+            powers = decay_powers(steps, keys, half_life)
+            reads, final = delta_read_write(state, keys, values / powers[:, None], queries, rates)
+            return reads * powers[:, None], final * powers[-1]
         return delta_read_write(state, keys, values, queries, rates)
-    reads, state, _ = _delta_scan_blocks(state, keys, values, queries, rates, chunk, ())
+    reads, state, _ = _delta_scan_blocks(state, keys, values, queries, rates, chunk, (), half_life)
     return reads, state
+
+
+def decay_powers(steps: int, reference: Tensor, half_life: float) -> Tensor:
+    """Return the retained fractions after one through steps tokens."""
+    positions = torch.arange(1, steps + 1, device=reference.device, dtype=reference.dtype)
+    return torch.exp2(-positions / half_life)
 
 
 def delta_scan_with_snapshots(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
-    positions: tuple[int, ...],
+    positions: tuple[int, ...], *, half_life: float | None = None,
 ) -> tuple[Tensor, tuple[Tensor, ...]]:
     """Return causal reads and states after the requested token counts."""
     steps = keys.size(1)
@@ -57,14 +70,14 @@ def delta_scan_with_snapshots(
     ):
         raise ValueError("snapshot positions must be increasing token counts within the sequence")
     reads, _, snapshots = _delta_scan_blocks(
-        state, keys, values, queries, rates, min(chunk, steps), positions,
+        state, keys, values, queries, rates, min(chunk, steps), positions, half_life,
     )
     return reads, snapshots
 
 
 def _delta_scan_blocks(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
-    positions: tuple[int, ...],
+    positions: tuple[int, ...], half_life: float | None,
 ) -> tuple[Tensor, Tensor, tuple[Tensor, ...]]:
     steps = keys.size(1)
 
@@ -75,6 +88,10 @@ def _delta_scan_blocks(
     keys, values, queries, rates = (
         tensor.unflatten(1, (-1, chunk)) for tensor in (keys, values, queries, rates)
     )
+    powers = decay_powers(chunk, keys, half_life) if half_life is not None else None
+    if powers is not None:
+        # Dividing local state and payloads by the cumulative decay reuses the delta solve.
+        values = values / powers[:, None]
     features = torch.cat((keys, queries), dim=-2)
     transposed = keys.transpose(-1, -2)
     gram, influence = (features @ transposed).split(chunk, dim=-2)
@@ -96,16 +113,24 @@ def _delta_scan_blocks(
         reads.append(torch.baddbmm(query_read, score, corrections))
         incoming = state
         state = torch.baddbmm(incoming, key_t, corrections)
-        end = (block + 1) * chunk
+        start = block * chunk
+        end = start + chunk
+        if powers is not None:
+            state = state * powers[min(end, steps) - start - 1]
         while position is not None and position <= end:
-            width = position - block * chunk
+            width = position - start
             # The triangular solve makes these corrections independent of later writes.
-            snapshot = state if width == chunk else torch.baddbmm(
-                incoming, key_t[:, :, :width], corrections[:, :width],
-            )
+            snapshot = state
+            if width < chunk:
+                snapshot = torch.baddbmm(incoming, key_t[:, :, :width], corrections[:, :width])
+                if powers is not None:
+                    snapshot = snapshot * powers[width - 1]
             snapshots.append(snapshot)
             position = next(pending, None)
-    return torch.cat(reads, dim=1)[:, :steps], state, tuple(snapshots)
+    output = torch.cat(reads, dim=1)
+    if powers is not None:
+        output = output * powers.repeat(len(reads))[:, None]
+    return output[:, :steps], state, tuple(snapshots)
 
 
 def delta_read_packed(

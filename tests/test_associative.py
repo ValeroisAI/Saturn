@@ -11,6 +11,45 @@ from saturn.recall_benchmark import evaluate_long_stream
 
 
 class AssociativeTests(unittest.TestCase):
+    def test_decayed_scan_and_snapshots_match_token_updates_and_gradients(self):
+        rng = torch.Generator().manual_seed(19)
+        chunk = 8
+        for steps, half_life in ((1, 1.0), (7, 32.0), (19, 1.0), (27, 256.0)):
+            with self.subTest(steps=steps, half_life=half_life):
+                def draw(*shape):
+                    return torch.randn(*shape, generator=rng, dtype=torch.float64)
+
+                inputs = (draw(2, 5, 3), F.normalize(draw(2, steps, 5), dim=-1),
+                          draw(2, steps, 3), draw(2, steps, 5), draw(2, steps).sigmoid())
+                inputs[-1][:, 1::3] = 0
+                for tensor in inputs:
+                    tensor.requires_grad_()
+                state, keys, values, queries, rates = inputs
+                reads, states = [], []
+                for i in range(steps):
+                    key = keys[:, i:i + 1]
+                    state = state * 2 ** (-1 / half_life)
+                    change = rates[:, i, None, None] * (values[:, i:i + 1] - key @ state)
+                    state = state + key.transpose(-1, -2) @ change
+                    reads.append(queries[:, i:i + 1] @ state)
+                    states.append(state)
+                expected = (torch.cat(reads, dim=1), states[-1])
+                output, final = delta_scan(*inputs, chunk, half_life=half_life)
+                torch.testing.assert_close(output, expected[0])
+                torch.testing.assert_close(final, expected[1])
+                positions = tuple(range(1, steps + 1))
+                captured_output, captured = delta_scan_with_snapshots(
+                    *inputs, chunk, positions, half_life=half_life,
+                )
+                torch.testing.assert_close(captured_output, expected[0])
+                for actual, reference in zip(captured, states):
+                    torch.testing.assert_close(actual, reference)
+                actual_loss = sum(t.square().sum() for t in (output, final, captured_output, *captured))
+                expected_loss = sum(t.square().sum() for t in (*expected, expected[0], *states))
+                for actual, reference in zip(torch.autograd.grad(actual_loss, inputs),
+                                             torch.autograd.grad(expected_loss, inputs)):
+                    torch.testing.assert_close(actual, reference)
+
     def test_grouped_writes_preserve_reads_at_boundaries_and_final_state(self):
         rng = torch.Generator().manual_seed(19)
         state = torch.randn(1, 8, 4, generator=rng)
