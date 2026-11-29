@@ -400,8 +400,23 @@ The recall sweep accepts `--stream-pair-cycle 0:10 19:11 14:12 4:15 50:9 32:8 3:
 
 The cycle was chosen from 100,000 sampled cycles per token type to maximize mean first-layer gate activity across the unpenalized checkpoints. A separate 25%-density probe tested unmarked three-token sequences consisting of context key 17, a rotating address key and value index 5. The value uses the context key two tokens back to open the write gate and the intervening key as the memory address. The three checkpoints of each variant scored 3/72 at 65,536 tokens. This exposes a failure mode missed by alternating key and value tokens.
 
+### Separating the WRITE context
+
+A pilot mixed triple distractors into half of the pair-training examples. It raised triple-gap recall at one million tokens from 3/72 to 46/72, but random-pair recall at 25% density fell from 65/72 to 1/72. The mean first-layer write rate on a value token preceded by another value two tokens back grew from 0.0012 to 0.038 across the three seeds. A separate pilot penalizing the maximum unmarked value write rate closed marked writes as well and scored near chance.
+
+`--write-context-margin-weight 0.1` applies the sparsity target to the context factor. The first-layer logit for the WRITE marker is pushed above +2.5, and the largest logit for any other grammar token is pushed below −2.5. These margins reach the exact endpoints of the sparse sigmoid. The learned content factor still controls the strength of each legitimate write. The option applies to structured recall with a sparse product delta gate. The forward and streaming code paths use the existing learned gate.
+
+Three training seeds used the same 600-step recipe with memory drift weight 0.3 and gap write rate weight 1. Retraining through the CLI reproduced every checkpoint tensor from the pilot.
+
+| One-million-token gap | Gap write penalty only | With context margin |
+| --- | ---: | ---: |
+| Random unmarked pairs in every slot | 4/72 | 69/72 |
+| Fixed-context triples in 25% of slots | 3/72 | 69/72 |
+
+All six margin trials per gap had zero relative matrix drift. For the dense random-pair stream on one CPU thread, median gap and query time fell from 3.562 s to 2.033 s. The trained gate lets the sparse scan skip writes across the gap. Both variants kept 4,864 bytes of stream state. Median training throughput was 125,494 tokens/s with the margin, compared with 129,324 tokens/s for the gap write penalty alone. The remaining three dense-pair errors were on earlier, original bindings.
+
 ## Next experiment
 
-Train with diverse unmarked triples and evaluate on held-out contexts, values and gap lengths. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Measure recall at higher binding and rewrite loads once gap writes are suppressed. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

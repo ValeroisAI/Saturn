@@ -8,7 +8,7 @@ from saturn.associative import delta_read_write
 from saturn.model import MAX_CONTEXT, CausalLM, ModelConfig, _scan
 from saturn.train import (
     evaluate_stream, forward_with_memory_drift, gap_write_rate, make_batch,
-    mean_squared_address_overlap, recall_batch, text_batch,
+    mean_squared_address_overlap, recall_batch, text_batch, write_context_margin_loss,
 )
 
 
@@ -168,6 +168,28 @@ class ModelTests(unittest.TestCase):
 
 
 class TrainingDataTests(unittest.TestCase):
+    def test_context_margin_requires_both_marker_and_unmarked_separation(self):
+        config = ModelConfig(86, width=16, layers=1, heads=2, write_gate="sparse",
+                             write_gate_combine="product")
+        model = CausalLM(config, "delta")
+        mixer = model.blocks[0].mixer
+        with torch.no_grad():
+            model.embedding.weight.zero_()
+            model.embedding.weight[:, 0] = -1
+            mixer.write_token.bias.zero_()
+            mixer.write_context.weight.zero_()
+            mixer.write_context.weight[:, 0] = 1
+        self.assertGreater(write_context_margin_loss(model).item(), 5)
+        with torch.no_grad():
+            model.embedding.weight[80, 0] = 1
+        self.assertEqual(write_context_margin_loss(model).item(), 0)
+        with torch.no_grad():
+            model.embedding.weight[17, 0] = 1
+        loss = write_context_margin_loss(model)
+        self.assertGreater(loss.item(), 5)
+        loss.backward()
+        self.assertGreater(mixer.write_context.weight.grad[0, 0].item(), 0)
+
     def test_gap_write_penalty_keeps_two_token_context(self):
         torch.manual_seed(7)
         model = CausalLM(ModelConfig(86, width=16, layers=1, heads=2), "delta").double()

@@ -140,6 +140,18 @@ def gap_write_rate(model: CausalLM, tokens: Tensor, episode: tuple[int, int, int
     return block.mixer.write_probabilities(local)[:, 2:].mean()
 
 
+def write_context_margin_loss(model: CausalLM) -> Tensor:
+    """Train the first-layer sparse product gate on all structured context tokens."""
+    block = model.blocks[0]
+    features = block.mix_norm(model.embedding.weight)
+    context = block.mixer._gate(features, features)[:, 1]
+    write_marker = token_vocab_size() - 6
+    unmarked = torch.cat((context[:write_marker], context[write_marker + 1:]))
+    # The sparse factor reaches 0 and 1 at logits -log(11) and +log(11).
+    margin = 2.5
+    return (margin + unmarked.amax()).relu() + (margin - context[write_marker]).relu()
+
+
 def _relative_memory_drift(before: Tensor, after: Tensor) -> Tensor:
     dimensions = tuple(range(1, before.ndim))
     change = (after - before).square().sum(dim=dimensions)
@@ -335,6 +347,8 @@ def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args,
             loss = loss + args.memory_drift_weight * drift
         if args.gap_write_rate_weight:
             loss = loss + args.gap_write_rate_weight * gap_write_rate(model, batch.tokens, args.train_episode)
+        if args.write_context_margin_weight:
+            loss = loss + args.write_context_margin_weight * write_context_margin_loss(model)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -404,6 +418,8 @@ def main() -> None:
                         help="Penalize memory changes across the synthetic gap (0 measures drift without a penalty)")
     parser.add_argument("--gap-write-rate-weight", type=float, default=0.0,
                         help="Penalize the mean first-layer write rate in the synthetic distractor gap")
+    parser.add_argument("--write-context-margin-weight", type=float, default=0.0,
+                        help="Train first-layer context logits to separate the synthetic WRITE marker")
     parser.add_argument("--recall-bindings", type=int, help="Use the controlled token-recall grammar")
     parser.add_argument("--recall-rewrites", type=int, default=0)
     parser.add_argument("--recall-queries", type=int, default=8)
@@ -484,6 +500,13 @@ def main() -> None:
         start, end = _gap_bounds(args.length, args.train_episode)
         if end <= start:
             parser.error("gap-write-rate-weight requires a nonempty training gap")
+    if not math.isfinite(args.write_context_margin_weight) or args.write_context_margin_weight < 0:
+        parser.error("write-context-margin-weight must be finite and nonnegative")
+    if args.write_context_margin_weight and (
+        args.train_episode is None or any(architecture != "delta" for architecture in args.architectures)
+        or args.write_gate != "sparse" or args.write_gate_combine != "product"
+    ):
+        parser.error("write-context-margin-weight requires structured recall with a sparse product delta gate")
     if args.stream_eval_lengths:
         if args.eval_episode is None or not args.hide_query_answers:
             parser.error("stream eval requires recall-bindings and hide-query-answers")
