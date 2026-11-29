@@ -14,32 +14,39 @@ class AssociativeTests(unittest.TestCase):
     def test_decayed_scan_and_snapshots_match_token_updates_and_gradients(self):
         rng = torch.Generator().manual_seed(19)
         chunk = 8
-        for steps, half_life in ((1, 1.0), (7, 32.0), (19, 1.0), (27, 256.0)):
-            with self.subTest(steps=steps, half_life=half_life):
+        cases = ((1, 1.0, False), (7, 32.0, False), (19, 1.0, False), (27, 256.0, False),
+                 (1, 7.0, True), (19, 1.0, True), (27, 32.0, True))
+        for steps, half_life, decay_on_write in cases:
+            with self.subTest(steps=steps, half_life=half_life, decay_on_write=decay_on_write):
                 def draw(*shape):
                     return torch.randn(*shape, generator=rng, dtype=torch.float64)
 
                 inputs = (draw(2, 5, 3), F.normalize(draw(2, steps, 5), dim=-1),
                           draw(2, steps, 3), draw(2, steps, 5), draw(2, steps).sigmoid())
                 inputs[-1][:, 1::3] = 0
+                inputs[-1][0, 0] = 0
                 for tensor in inputs:
                     tensor.requires_grad_()
                 state, keys, values, queries, rates = inputs
                 reads, states = [], []
                 for i in range(steps):
                     key = keys[:, i:i + 1]
-                    state = state * 2 ** (-1 / half_life)
+                    decay = 2 ** (-1 / half_life)
+                    if decay_on_write:
+                        decay = torch.where(rates[:, i, None, None] > 0, rates.new_tensor(decay), 1)
+                    state = state * decay
                     change = rates[:, i, None, None] * (values[:, i:i + 1] - key @ state)
                     state = state + key.transpose(-1, -2) @ change
                     reads.append(queries[:, i:i + 1] @ state)
                     states.append(state)
                 expected = (torch.cat(reads, dim=1), states[-1])
-                output, final = delta_scan(*inputs, chunk, half_life=half_life)
+                output, final = delta_scan(*inputs, chunk, half_life=half_life, decay_on_write=decay_on_write)
                 torch.testing.assert_close(output, expected[0])
                 torch.testing.assert_close(final, expected[1])
                 positions = tuple(range(1, steps + 1))
                 captured_output, captured = delta_scan_with_snapshots(
                     *inputs, chunk, positions, half_life=half_life,
+                    decay_on_write=decay_on_write,
                 )
                 torch.testing.assert_close(captured_output, expected[0])
                 for actual, reference in zip(captured, states):
@@ -59,11 +66,32 @@ class AssociativeTests(unittest.TestCase):
         positions = torch.tensor([4, 5, 6, 7, 19, 120, 121, 122, 253, 254, 256])
         rates = torch.zeros(1, 257)
         rates[:, positions] = torch.rand(1, len(positions), generator=rng)
-        expected, final = delta_scan(state, keys, values, queries, rates, chunk=8)
-        for chunk in (1, 3, 8, 16):
-            output, updated = delta_read_grouped(state, keys, values, queries, rates, positions, chunk)
-            torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
-            torch.testing.assert_close(updated, final, rtol=1e-5, atol=1e-6)
+        for half_life in (None, 4.0):
+            expected, final = delta_scan(state, keys, values, queries, rates, chunk=8,
+                                         half_life=half_life, decay_on_write=half_life is not None)
+            for chunk in (1, 3, 8, 16):
+                output, updated = delta_read_grouped(state, keys, values, queries, rates, positions, chunk,
+                                                    write_half_life=half_life)
+                torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(updated, final, rtol=1e-5, atol=1e-6)
+
+    def test_write_decay_bounds_inverse_scale_for_many_sparse_writes(self):
+        rng = torch.Generator().manual_seed(32)
+        state = torch.randn(2, 5, 3, generator=rng)
+        keys = F.normalize(torch.randn(2, 1001, 5, generator=rng), dim=-1)
+        values = torch.randn(2, 1001, 3, generator=rng)
+        queries = torch.randn(2, 1001, 5, generator=rng)
+        positions = torch.arange(1, 1001, 3)
+        rates = torch.zeros(2, 1001)
+        rates[:, positions] = 0.7
+        rates[0, positions[1::2]] = 0
+        expected = delta_scan(state, keys, values, queries, rates, 32, half_life=1, decay_on_write=True)
+        wide = delta_scan(state, keys, values, queries, rates, 1024, half_life=1, decay_on_write=True)
+        for actual, reference in zip(wide, expected):
+            torch.testing.assert_close(actual, reference)
+        packed = delta_read_packed(state, keys, values, queries, rates, positions, write_half_life=1)
+        for actual, reference in zip(packed, expected):
+            torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-6)
 
     def test_batched_delta_scan_matches_ordered_blocks_and_gradients(self):
         rng = torch.Generator().manual_seed(42)

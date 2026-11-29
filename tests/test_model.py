@@ -165,21 +165,22 @@ class ModelTests(unittest.TestCase):
         torch.testing.assert_close(torch.cat(pieces, dim=1), model(self.tokens), rtol=1e-5, atol=1e-6)
 
     @torch.inference_mode()
-    def test_delta_half_life_uses_elapsed_tokens_even_without_writes(self):
-        config = ModelConfig(54, width=16, layers=1, heads=2, max_context=65,
-                             address_width=8, value_width=4, write_gate="sparse",
-                             write_gate_bias=-1, delta_half_life=12)
-        model = CausalLM(config, "delta").eval()
-        prefix, state = model.stream(self.tokens[:, :5])
-        chunk, updated = model.stream(self.tokens[:, 5:52], state)
-        torch.testing.assert_close(torch.cat((prefix, chunk), dim=1), model(self.tokens[:, :52]),
-                                   rtol=1e-5, atol=1e-6)
-        model.blocks[0].mixer.write_token.bias.fill_(-20)
-        original = updated.layers[0].memory
-        self.assertGreater(original.abs().sum().item(), 0)
-        _, aged = model.stream(self.tokens[:, 52:64], updated)
-        torch.testing.assert_close(aged.layers[0].memory, original * 0.5)
-        self.assertEqual(aged.tensor_bytes, updated.tensor_bytes)
+    def test_delta_half_life_distinguishes_tokens_and_writes_in_idle_spans(self):
+        for decay, retention in (("tokens", 0.5), ("writes", 1)):
+            config = ModelConfig(54, width=16, layers=1, heads=2, max_context=65,
+                                 address_width=8, value_width=4, write_gate="sparse",
+                                 write_gate_bias=-1, delta_half_life=12, delta_decay=decay)
+            model = CausalLM(config, "delta").eval()
+            prefix, state = model.stream(self.tokens[:, :5])
+            chunk, updated = model.stream(self.tokens[:, 5:52], state)
+            torch.testing.assert_close(torch.cat((prefix, chunk), dim=1), model(self.tokens[:, :52]),
+                                       rtol=1e-5, atol=1e-6)
+            model.blocks[0].mixer.write_token.bias.fill_(-20)
+            original = updated.layers[0].memory
+            self.assertGreater(original.abs().sum().item(), 0)
+            _, aged = model.stream(self.tokens[:, 52:64], updated)
+            torch.testing.assert_close(aged.layers[0].memory, original * retention)
+            self.assertEqual(aged.tensor_bytes, updated.tensor_bytes)
     @torch.inference_mode()
     def test_recurrent_last_logit_matches_full_prefill(self):
         for architecture in ("reflex", "delta"):

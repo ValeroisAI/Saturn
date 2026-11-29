@@ -29,6 +29,7 @@ class ModelConfig:
     local_mixer: str = "static"
     attention_window: int | None = None
     delta_half_life: float | None = None
+    delta_decay: str = "tokens"
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -54,7 +55,11 @@ class ModelConfig:
         if self.delta_half_life is not None and (
             not math.isfinite(self.delta_half_life) or self.delta_half_life < 1
         ):
-            raise ValueError("delta_half_life must be at least one token and finite")
+            raise ValueError("delta_half_life must be finite and at least one")
+        if self.delta_decay not in ("tokens", "writes"):
+            raise ValueError("delta_decay must be tokens or writes")
+        if self.delta_decay == "writes" and self.delta_half_life is None:
+            raise ValueError("write-based decay requires a delta half-life")
         if not math.isfinite(self.write_gate_bias) or abs(self.write_gate_bias) > torch.finfo(torch.float32).max:
             raise ValueError("write_gate_bias must be representable in FP32")
 
@@ -203,6 +208,7 @@ class TokenMemoryMixer(nn.Module):
         self.attention = attention
         self.attention_window = config.attention_window
         self.delta_half_life = config.delta_half_life
+        self.decay_on_write = config.delta_decay == "writes"
         self.chunk = config.scan_chunk
         self.sparse_gate = config.write_gate == "sparse" and not attention
         self.product_gate = config.write_gate_combine == "product"
@@ -326,7 +332,7 @@ class TokenMemoryMixer(nn.Module):
         keys, queries, payload, gate, local, _ = self._features(x, None)
         inputs = self._delta_inputs(keys, queries, payload, gate, None)
         reads, snapshots = delta_scan_with_snapshots(
-            *inputs, self.chunk, positions, half_life=self.delta_half_life,
+            *inputs, self.chunk, positions, half_life=self.delta_half_life, decay_on_write=self.decay_on_write,
         )
         return local + self.output(reads.to(local.dtype)), snapshots
 
@@ -344,21 +350,25 @@ class TokenMemoryMixer(nn.Module):
         self, memory: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor,
     ) -> tuple[Tensor, Tensor]:
         if self.sparse_gate and rates.device.type == "cpu" and not torch.is_grad_enabled():
+            idle_retains_state = self.delta_half_life is None or self.decay_on_write
             if not rates.any():
                 reads = queries @ memory
-                if self.delta_half_life is None:
+                if idle_retains_state:
                     return reads, memory
                 powers = decay_powers(keys.size(1), keys, self.delta_half_life)
                 return reads * powers[:, None], memory * powers[-1]
-            if self.delta_half_life is None and rates.size(0) == 1 and rates.size(1) >= self.chunk:
+            if idle_retains_state and rates.size(0) == 1 and rates.size(1) >= self.chunk:
                 positions = rates[0].nonzero().flatten()
                 active, steps = positions.numel(), rates.size(1)
                 if active <= min(self.chunk, steps // 2):
-                    return delta_read_packed(memory, keys, values, queries, rates, positions)
+                    return delta_read_packed(memory, keys, values, queries, rates, positions,
+                                             write_half_life=self.delta_half_life)
                 # Dense BLAS wins at higher write densities on the CPU.
                 if active <= 3 * steps // 8:
-                    return delta_read_grouped(memory, keys, values, queries, rates, positions, self.chunk)
-        return delta_scan(memory, keys, values, queries, rates, self.chunk, half_life=self.delta_half_life)
+                    return delta_read_grouped(memory, keys, values, queries, rates, positions, self.chunk,
+                                              write_half_life=self.delta_half_life)
+        return delta_scan(memory, keys, values, queries, rates, self.chunk,
+                          half_life=self.delta_half_life, decay_on_write=self.decay_on_write)
 
 
 class AttentionMixer(nn.Module):

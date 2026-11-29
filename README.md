@@ -484,8 +484,34 @@ In the paired one-million-token synthetic test with 64 bindings, 256 rewrites an
 python -m saturn.model_benchmark --checkpoint delta-models/delta-seed19.pt --input-text validation.txt --teacher-forced --delta-half-life 64 --lengths 1000000
 ```
 
+### Decay on active writes
+
+With `--delta-decay writes`, each token with a positive write gate contributes one event to the half-life. Idle tokens leave the matrix intact. The sparse CPU scan can still pack active writes into bounded groups. It rescales reads by the number of causal events, including an event at the current token. The dense and sparse results are tested against ordered updates.
+
+The frozen text evaluations use the same three WikiText-2 checkpoints. The paired synthetic evaluations use three separate recall checkpoints and 144 total queries at one million tokens. All write-based settings had zero matrix drift across the idle gap.
+
+| Decay rule | Half-life | Continuous 1M bits/byte | Dense 1M recall |
+| --- | ---: | ---: | ---: |
+| Disabled | — | 2.65574 | 142/144 |
+| Every token | 64 | 2.58332 | 11/144 |
+| Active writes | 64 | 2.58334 | 122/144 |
+| Active writes | 128 | 2.58430 | 135/144 |
+| Active writes | 256 | 2.58652 | 139/144 |
+| Active writes | 512 | 2.59049 | 141/144 |
+| Active writes | 1,024 | 2.59649 | 142/144 |
+
+Training with a 64-write half-life yielded 2.58111 bits/byte on one million validation bytes and a median 105,425 training bytes/s. Retraining the synthetic recipe at that setting yielded 124/144. This exposes the accuracy cost of forgetting during a dense prefix, even when the later gap preserves the matrix.
+
+Three additional shared episodes per recall checkpoint yielded 211/216 without decay and 212/216 at a half-life of 1,024 writes. The latter retained 9,728 bytes of state in the two-layer text models and scored a median 2.59188 bits/byte on the portion after the tuning prefix.
+
+On the seed-19 text checkpoint, enabling the 1,024-write half-life reduced last-logit prefill from 197,120 to 178,266 bytes/s and increased median decode time from 432 to 476 µs at one million total tokens. The generation sweep used one CPU thread and the same validation file for both conditions.
+
+```sh
+python -m saturn.model_benchmark --checkpoint delta-models/delta-seed19.pt --input-text validation.txt --teacher-forced --delta-half-life 1024 --delta-decay writes --lengths 1000000
+```
+
 ## Next experiment
 
-Age the delta matrix on active writes and compare the text gain and long-gap retention against fixed per-token decay. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Profile the decay scan overhead, then compare a smooth decay driven by write strength with binary active-write decay at the same state budget. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
