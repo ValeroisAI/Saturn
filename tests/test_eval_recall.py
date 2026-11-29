@@ -57,6 +57,26 @@ class EvalRecallTests(unittest.TestCase):
         one, two = _cli(blobs)["checkpoints"]
         self.assertEqual(one["results"], two["results"])
 
+    def test_stream_pair_cycle_keeps_phase_across_chunks(self):
+        with mock.patch.object(CausalLM, "stream", autospec=True, side_effect=CausalLM.stream) as stream:
+            result = _cli({"d.pt": _blob("delta")}, "--stream-lengths", "547",
+                          "--stream-pair-cycle", "1:2", "3:4", "5:6", "--stream-measure-drift")
+        first_stream = result["checkpoints"][0]["results"][1]
+        self.assertEqual(first_stream["pair_distractors"], 260)
+        self.assertGreaterEqual(first_stream["relative_memory_drift"], 0)
+        first_chunk, second_chunk = (call.args[1][0] for call in stream.call_args_list[1:3])
+        cycle = torch.tensor([1, 66, 3, 68, 5, 70])
+        expected = cycle[torch.arange(520) % cycle.numel()]
+        torch.testing.assert_close(torch.cat((first_chunk, second_chunk[:-1])), expected)
+        self.assertIn(second_chunk[-1].item(), range(82, 86))
+
+    def test_stream_pair_cycle_rejects_invalid_and_conflicting_setup(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for extra in (("1:16",), ("1",), ("1:2", "--stream-pair-noise", "1")):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    _cli({"d.pt": _blob("delta")}, "--stream-lengths", "80",
+                         "--stream-pair-cycle", *extra)
+
     def test_rejects_wrong_vocab_context_and_bad_fit(self):
         with self.assertRaises(SystemExit):
             _cli({"v.pt": _blob("delta", vocab=40)})

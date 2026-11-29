@@ -140,6 +140,12 @@ def gap_write_rate(model: CausalLM, tokens: Tensor, episode: tuple[int, int, int
     return block.mixer.write_probabilities(local)[:, 2:].mean()
 
 
+def _relative_memory_drift(before: Tensor, after: Tensor) -> Tensor:
+    dimensions = tuple(range(1, before.ndim))
+    change = (after - before).square().sum(dim=dimensions)
+    return change / (1 + before.detach().square().sum(dim=dimensions))
+
+
 def forward_with_memory_drift(
     model: CausalLM, tokens: Tensor, episode: tuple[int, int, int],
 ) -> tuple[Tensor, Tensor]:
@@ -149,11 +155,7 @@ def forward_with_memory_drift(
         logits = model(tokens)
         return logits, logits.new_zeros(())
     logits, layers = model.forward_with_memory_snapshots(tokens, (gap_start, gap_end))
-    drift = [
-        (end - start).square().sum(dim=(-2, -1))
-        / (1 + start.detach().square().sum(dim=(-2, -1)))
-        for start, end in layers
-    ]
+    drift = [_relative_memory_drift(start, end) for start, end in layers]
     return logits, torch.stack(drift).mean()
 
 
@@ -226,7 +228,10 @@ def evaluate(
 
 
 @torch.inference_mode()
-def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch.device) -> dict:
+def evaluate_stream(
+    model: CausalLM, length: int, args, seed: int, device: torch.device, *,
+    pair_cycle: tuple[tuple[int, int], ...] = (), measure_drift: bool = False,
+) -> dict:
     """Test recall across an incrementally generated filler gap."""
     rng = torch.Generator().manual_seed(seed)
     distractor_rng = torch.Generator().manual_seed(seed ^ 0xCA51)
@@ -235,6 +240,8 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
     batch = make_batch(None, minimum, 1, rng, device, spec, hide_query_answers=True)
     prefix = 3 * (spec[0] + spec[1])
     _, state = model.stream(batch.tokens[:, :prefix], last_only=True)
+    before = tuple(layer.memory for layer in state.layers) if measure_drift else ()
+    cycle = torch.tensor(pair_cycle) + torch.tensor([0, 64]) if pair_cycle else None
     state_bytes = state.tensor_bytes
     _sync(device)
     start = time.perf_counter()
@@ -244,13 +251,18 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
     for offset in range(0, filler_length, 512):
         steps = min(512, filler_length - offset)
         filler = token_vocab_size() - 4 + torch.randint(4, (1, steps), generator=rng)
-        if args.stream_key_noise:
+        if cycle is not None:
+            slots = (offset // 2 + torch.arange(steps // 2)) % len(cycle)
+            filler[:, :2 * len(slots)] = cycle[slots].flatten()
+            pair_distractors += len(slots)
+        elif args.stream_key_noise:
             filler, selected = _with_key_noise(filler, args.stream_key_noise, distractor_rng)
             key_distractors += selected.sum().item()
         elif args.stream_pair_noise:
             filler, selected = inject_key_value_pairs(filler, args.stream_pair_noise, distractor_rng)
             pair_distractors += selected.sum().item()
         _, state = model.stream(filler.to(device), state, last_only=True)
+    after = tuple(layer.memory for layer in state.layers) if measure_drift else ()
     outputs, state = model.stream(batch.tokens[:, prefix:], state)
     _sync(device)
     elapsed = time.perf_counter() - start
@@ -262,7 +274,7 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
         "earlier": batch.earlier_writes, "later": ~batch.earlier_writes,
         "original": ~batch.rewritten, "rewritten": batch.rewritten,
     }
-    return {
+    result = {
         "length": length,
         "episode_seed": seed,
         "filler_tokens": filler_length,
@@ -275,6 +287,11 @@ def evaluate_stream(model: CausalLM, length: int, args, seed: int, device: torch
             for label, mask in groups.items()
         },
     }
+    if measure_drift:
+        result["relative_memory_drift"] = torch.stack([
+            _relative_memory_drift(initial, final) for initial, final in zip(before, after)
+        ]).mean().item()
+    return result
 
 
 def train_one(architecture: str, seed: int, datasets, config: ModelConfig, args, device) -> dict:

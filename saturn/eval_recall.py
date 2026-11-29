@@ -17,6 +17,17 @@ from .train import evaluate, evaluate_stream
 
 _RECURRENT = ("reflex", "delta")
 _KEY_COUNT = 64
+_VALUE_COUNT = 16
+
+
+def _parse_pair(text: str) -> tuple[int, int]:
+    try:
+        key, value = map(int, text.split(":"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("a pair must be KEY:VALUE") from error
+    if not 0 <= key < _KEY_COUNT or not 0 <= value < _VALUE_COUNT:
+        raise argparse.ArgumentTypeError("pair key must be in 0..63 and value in 0..15")
+    return key, value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -37,6 +48,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--stream-key-noise", type=float, default=0.0)
     parser.add_argument("--stream-pair-noise", type=float, default=0.0,
                         help="Probability of an unmarked key/value pair per streaming gap pair slot")
+    parser.add_argument("--stream-pair-cycle", type=_parse_pair, nargs="+", default=(),
+                        metavar="KEY:VALUE", help="Repeat the supplied pairs across the streaming gap")
+    parser.add_argument("--stream-measure-drift", action="store_true",
+                        help="Report relative memory drift before the query suffix")
     parser.add_argument("--stream-eval-repeats", type=int, default=1)
     parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--threads", type=int, default=1)
@@ -58,8 +73,12 @@ def _specs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[tu
         parser.error("stream-key-noise requires stream-lengths")
     if args.stream_pair_noise and not args.stream_lengths:
         parser.error("stream-pair-noise requires stream-lengths")
-    if (args.key_noise and args.pair_noise) or (args.stream_key_noise and args.stream_pair_noise):
-        parser.error("choose standalone keys or key/value pairs for each gap")
+    if (args.stream_pair_cycle or args.stream_measure_drift) and not args.stream_lengths:
+        parser.error("stream-pair-cycle and stream-measure-drift require stream-lengths")
+    if args.key_noise and args.pair_noise:
+        parser.error("choose standalone keys or key/value pairs for the context gap")
+    if sum(map(bool, (args.stream_key_noise, args.stream_pair_noise, args.stream_pair_cycle))) > 1:
+        parser.error("choose one distractor scheme for the streaming gap")
     if args.stream_eval_repeats != 1 and not args.stream_lengths:
         parser.error("stream-eval-repeats requires stream-lengths")
     if len(set(args.checkpoints)) != len(args.checkpoints):
@@ -124,7 +143,9 @@ def run(args: argparse.Namespace, specs: list[tuple[int, int, int]]) -> dict:
                         seed = args.seed + 3 + 1009 * repeat
                         results.append({**base, "mode": "stream", "repeat": repeat,
                                         "key_noise": args.stream_key_noise, "pair_noise": args.stream_pair_noise,
-                                        **evaluate_stream(model, length, eval_args, seed, device)})
+                                        **evaluate_stream(model, length, eval_args, seed, device,
+                                                          pair_cycle=args.stream_pair_cycle,
+                                                          measure_drift=args.stream_measure_drift)})
         checkpoints.append({
             "path": str(path),
             "architecture": model.architecture,

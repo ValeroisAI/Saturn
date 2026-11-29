@@ -387,8 +387,21 @@ The three CPU seeds used the same recipe as the single-pass test with memory dri
 
 At weight 1, median write rate on marked writes at 512 tokens was 0.791, compared with 0.776 for weight zero. The million-token result spans two shared episodes per trained checkpoint. The penalty stays off by default and is available for structured delta training on the synthetic grammar.
 
+### Structured distractor stress tests
+
+A 65,536-token probe repeating one unmarked key/value pair scored 66/72 without the gap penalty and 69/72 at weight 1. Median relative memory drift was 0.01335 and 0.01589 respectively.
+
+The recall sweep accepts `--stream-pair-cycle 0:10 19:11 14:12 4:15 50:9 32:8 3:3 53:5` to repeat eight pairs with the same phase over chunk boundaries. Keys and values use zero-based indices. `--stream-measure-drift` scores the relative change from the end of the write prefix to the end of the gap, reusing the training loss normalization. For a comparison at the same density, use `--stream-pair-noise 1` in place of the cycle. Both runs used 64 keys, 32 rewrites, 12 queries and two common episodes per checkpoint (`--seed 301 --stream-eval-repeats 2`).
+
+| Gap at 1M tokens | Weight 0 recall | Weight 1 recall | Median relative drift, weights 0 and 1 |
+| --- | ---: | ---: | ---: |
+| Eight-pair cycle | 66/72 | 61/72 | 0.329 and 0.255 |
+| Independently sampled pairs in every slot | 11/72 | 4/72 | 0.992 and 0.992 |
+
+The cycle was chosen from 100,000 sampled cycles per token type to maximize mean first-layer gate activity across the unpenalized checkpoints. A separate 25%-density probe tested unmarked three-token sequences consisting of context key 17, a rotating address key and value index 5. The value uses the context key two tokens back to open the write gate and the intervening key as the memory address. The three checkpoints of each variant scored 3/72 at 65,536 tokens. This exposes a failure mode missed by alternating key and value tokens.
+
 ## Next experiment
 
-A 65,536-token stress probe filled the gap with the same unmarked key/value pair. The pair was chosen by maximizing the average first-layer write rate across the three unpenalized checkpoints. On two fixed examples per checkpoint, recall was 66/72 without the gap penalty and 69/72 with weight 1. Median relative memory drift increased from 0.01335 to 0.01589. A single repeated pair concentrates writes on one region of memory. The next probe should alternate among distinct high-write-rate keys to measure interference across more addresses. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Train with diverse unmarked triples and evaluate on held-out contexts, values and gap lengths. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)
