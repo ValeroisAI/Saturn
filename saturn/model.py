@@ -26,6 +26,7 @@ class ModelConfig:
     write_gate: str = "sigmoid"
     write_gate_bias: float = -2.0
     write_gate_combine: str = "sum"
+    local_mixer: str = "static"
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -42,6 +43,8 @@ class ModelConfig:
             raise ValueError("write_gate must be sigmoid or sparse")
         if self.write_gate_combine not in ("sum", "product"):
             raise ValueError("write_gate_combine must be sum or product")
+        if self.local_mixer not in ("static", "gated"):
+            raise ValueError("local_mixer must be static or gated")
         if not math.isfinite(self.write_gate_bias) or abs(self.write_gate_bias) > torch.finfo(torch.float32).max:
             raise ValueError("write_gate_bias must be representable in FP32")
 
@@ -151,6 +154,37 @@ def _local_mix(conv: nn.Conv1d, sequence: Tensor, steps: int) -> Tensor:
     return conv(sequence).transpose(1, 2)
 
 
+def _gated_local_mix(
+    conv: nn.Conv1d, sequence: Tensor, x: Tensor, gate_weight: Tensor, gate_bias: Tensor,
+) -> Tensor:
+    steps = x.size(1)
+    far_width = conv.kernel_size[0] // 2
+    near_width = conv.kernel_size[0] - far_width
+    cpu_direct = sequence.device.type == "cpu" and sequence.dtype in (torch.float32, torch.float64)
+    if cpu_direct and conv.kernel_size[0] == 4:
+        history = sequence.transpose(1, 2)
+        first, second, third, fourth = conv.weight[:, 0].unbind(1)
+        far = torch.addcmul(history[:, :steps] * first, history[:, 1:steps + 1], second)
+        near = torch.addcmul(history[:, 2:steps + 2] * third, history[:, 3:], fourth)
+    elif cpu_direct and steps == 1:
+        far_weight, near_weight = conv.weight[:, 0].split((far_width, near_width), dim=1)
+        far = (sequence[:, :, :far_width] * far_weight).sum(dim=-1)[:, None]
+        near = (sequence[:, :, -near_width:] * near_weight).sum(dim=-1)[:, None]
+    else:
+        if far_width == near_width:
+            kernels = conv.weight.reshape(-1, 1, near_width)
+        else:
+            far_weight, near_weight = conv.weight[:, 0].split((far_width, near_width), dim=1)
+            kernels = torch.stack((F.pad(far_weight, (0, 1)), near_weight), dim=1)
+            kernels = kernels.reshape(-1, 1, near_width)
+        bands = F.conv1d(sequence, kernels, groups=conv.groups).unflatten(1, (conv.groups, 2))
+        far = bands[:, :, 0, :steps].transpose(1, 2)
+        near = bands[:, :, 1, far_width:].transpose(1, 2)
+    gate = torch.addcmul(gate_bias, x, gate_weight).sigmoid().to(near.dtype)
+    # A zero gate logit recovers the sum of the original taps.
+    return 2 * torch.lerp(far, near, gate) + conv.bias.to(near.dtype)
+
+
 class TokenMemoryMixer(nn.Module):
     """Share token-local address, value, and write-gate features across readers."""
 
@@ -178,6 +212,8 @@ class TokenMemoryMixer(nn.Module):
         nn.init.constant_(self.write_token.bias, initial_bias)
         nn.init.zeros_(self.write_context.weight)
         self.local = nn.Conv1d(config.width, config.width, config.local_width, groups=config.width)
+        self.local_gate_weight = nn.Parameter(torch.zeros(config.width)) if config.local_mixer == "gated" else None
+        self.local_gate_bias = nn.Parameter(torch.zeros(config.width)) if config.local_mixer == "gated" else None
         self.output = nn.Linear(config.value_width, config.width)
         if attention:
             self.recency = nn.Parameter(torch.tensor(0.0))
@@ -239,7 +275,11 @@ class TokenMemoryMixer(nn.Module):
         payload = self.value(x)
         gate = self._gate(x, history[:, -(steps + 2):-2])
         local_steps = steps + self.local.kernel_size[0] - 1
-        local = _local_mix(self.local, history[:, -local_steps:].transpose(1, 2), steps)
+        sequence = history[:, -local_steps:].transpose(1, 2)
+        if self.local_gate_weight is None:
+            local = _local_mix(self.local, sequence, steps)
+        else:
+            local = _gated_local_mix(self.local, sequence, x, self.local_gate_weight, self.local_gate_bias)
         tail = history[:, -(history.size(1) - steps):].transpose(1, 2)
         return keys, queries, payload, gate, local, tail
 
@@ -376,6 +416,8 @@ class CausalLM(nn.Module):
             "delta": lambda config: TokenMemoryMixer(config, attention=False),
             "memory_attention": lambda config: TokenMemoryMixer(config, attention=True),
         }
+        if config.local_mixer == "gated" and architecture not in ("delta", "memory_attention"):
+            raise ValueError("the gated local mixer requires delta or memory_attention")
         self.config = config
         self.architecture = architecture
         self.embedding = nn.Embedding(config.vocab_size, config.width)

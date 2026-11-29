@@ -1,3 +1,4 @@
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -6,6 +7,7 @@ from torch.nn import functional as F
 
 from saturn.associative import delta_read_write
 from saturn.model import MAX_CONTEXT, CausalLM, ModelConfig, _scan
+from saturn.model_benchmark import score_text
 from saturn.train import (
     evaluate_stream, forward_with_memory_drift, gap_write_rate, make_batch,
     mean_squared_address_overlap, recall_batch, text_batch, write_context_margin_loss,
@@ -65,6 +67,56 @@ class ModelTests(unittest.TestCase):
         torch.manual_seed(42)
         self.config = ModelConfig(54, width=16, layers=2, heads=2, max_context=65)
         self.tokens = torch.randint(0, 54, (2, 65))
+
+    @torch.inference_mode()
+    def test_teacher_forced_loss_matches_full_next_token_loss(self):
+        inputs = self.tokens[:, :-1]
+        targets = self.tokens[:, 1:]
+        for architecture in ("delta", "memory_attention"):
+            model = CausalLM(self.config, architecture).eval()
+            expected = F.cross_entropy(model(inputs).flatten(0, 1), targets.flatten()).item()
+            report = score_text(model, self.tokens, inputs.size(1), chunk=19,
+                                compact_values=architecture == "memory_attention")
+            self.assertAlmostEqual(report["bits_per_byte"], expected / math.log(2), places=6)
+            self.assertEqual(report["total_tokens"], inputs.size(1))
+        with self.assertRaisesRegex(ValueError, "one target byte"):
+            score_text(model, inputs, inputs.size(1), chunk=19)
+
+    @torch.inference_mode()
+    def test_gated_local_blend_starts_static_and_streams_with_same_history(self):
+        for width in (2, 4, 5, 8):
+            with self.subTest(width=width):
+                base = dict(vocab_size=54, width=16, heads=2, layers=2, local_width=width)
+                torch.manual_seed(19)
+                static = CausalLM(ModelConfig(**base), "delta").eval()
+                torch.manual_seed(19)
+                gated = CausalLM(ModelConfig(**base, local_mixer="gated"), "delta").eval()
+                static_logits, static_state = static.stream(self.tokens)
+                torch.testing.assert_close(gated(self.tokens), static_logits)
+                for block in gated.blocks:
+                    block.mixer.local_gate_weight.fill_(0.5)
+                expected = gated(self.tokens)
+                self.assertFalse(torch.allclose(expected, static_logits))
+                values, state = [], None
+                for tokens in self.tokens.split((1, 29, 1, 34), dim=1):
+                    logits, state = gated.stream(tokens, state)
+                    values.append(logits)
+                torch.testing.assert_close(torch.cat(values, dim=1), expected, rtol=1e-5, atol=1e-6)
+                self.assertEqual(state.tensor_bytes, static_state.tensor_bytes)
+
+    def test_gated_local_blend_learns_and_supports_cached_attention(self):
+        config = ModelConfig(54, width=16, heads=2, layers=1, local_width=5, local_mixer="gated")
+        model = CausalLM(config, "memory_attention")
+        gate = model.blocks[0].mixer.local_gate_weight
+        grad, = torch.autograd.grad(model(self.tokens).square().mean(), gate)
+        self.assertTrue(grad.isfinite().all() and grad.abs().sum() > 0)
+        model.eval()
+        with torch.inference_mode():
+            gate.copy_(grad * 10)
+            cache = model.start_cache(self.tokens.size(1), compact_values=True)
+            first = model.stream_cached(self.tokens[:, :19], cache)
+            rest = model.stream_cached(self.tokens[:, 19:], cache)
+            torch.testing.assert_close(torch.cat((first, rest), dim=1), model(self.tokens))
 
     @torch.inference_mode()
     def test_both_mixers_are_causal(self):

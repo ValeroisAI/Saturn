@@ -421,8 +421,31 @@ Both recipes used 64 bindings, 48 queries, length 768, batch four and 300 steps.
 
 The synthetic sampler now groups rewrites by address and computes value offsets with cumulative sums. RNG states and all episode tensors matched the sequential implementation in 70 paired checks. At batch four, 64 bindings and 128 rewrites, median episode generation fell from 2.39 ms to 0.171 ms. The matched higher-load training recipe rose from 145,185 to 161,583 tokens/s with identical parameters for each of the three trained checkpoints.
 
+### Input-dependent local mixing on WikiText-2
+
+`--local-mixer gated` splits the causal tap weights into a recent band and an older band. A sigmoid of the current normalized feature chooses the blend per channel. Zero-initialized gate parameters recover the static convolution, with the same lookback and the same initial shared parameters. The four-tap CPU path uses shifted elementwise products instead of a grouped convolution. In a batch-eight, length-256 microbenchmark, local forward and backward time fell from 1.47 ms to 0.79 ms.
+
+Each two-layer sparse delta model saw 1,024,000 training bytes per seed. The short-context score uses paired sampled windows from the official WikiText-2 validation split. The long score carries state through the first one million predictions in the same validation file with 512-token chunks. Values are medians over three seeds.
+
+| Local mixer | Parameters | 2,048-byte window bits/byte | Continuous 1M bits/byte | CPU training bytes/s |
+| --- | ---: | ---: | ---: | ---: |
+| Static, four taps | 96,514 | 2.6069 | 2.65574 | 109,762 |
+| Gated, four taps | 96,770 | 2.6039 | 2.65605 | 108,358 |
+| Static, eight taps | 97,026 | 2.6715 | — | 108,602 |
+| Gated, eight taps | 97,282 | 2.6694 | — | 97,321 |
+
+The four-tap blend improved sampled-window loss slightly. The continuous scores were nearly equal, with gains in one seed and higher loss in two. Replacing the learned input-dependent gate with its bias in the trained gated checkpoints increased sampled-window loss by a median of 0.014 bits/byte. This isolates the effect of the input dependence within those models.
+
+In the separate batch-one generation sweep at one million total tokens, static and gated four-tap models prefetched 171.6K and 172.9K bytes/s. Median greedy decode latency was 419 µs and 466 µs respectively. Both carried 9,728 bytes of state. A single-token kernel that looked faster in isolation added about 6 µs per decode step in a paired same-checkpoint test and was discarded.
+
+The benchmark can score next bytes directly on a contiguous file. The file must include the target byte immediately after the last input.
+
+```sh
+python -m saturn.model_benchmark --checkpoint gated-models/delta-seed19.pt --input-text validation.txt --teacher-forced --lengths 2048 1000000 --chunk 512
+```
+
 ## Next experiment
 
-Use the zero-drift synthetic model as the controlled recall baseline and measure a bounded, input-dependent local mixer on held-out WikiText-2 bytes. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Compare the real-text results to a short causal attention window at a similar fixed state budget. This tests how much local content-based token selection accounts for the gap to full attention. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

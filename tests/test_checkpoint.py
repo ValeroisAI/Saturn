@@ -41,6 +41,10 @@ class CheckpointTests(unittest.TestCase):
                 "memory_attention",
                 ModelConfig(48, width=16, layers=2, heads=2, max_context=64),
             ),
+            (
+                "delta",
+                ModelConfig(48, width=16, layers=2, heads=2, max_context=64, local_mixer="gated"),
+            ),
         ]
         for architecture, config in configs:
             with self.subTest(architecture=architecture):
