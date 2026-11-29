@@ -464,8 +464,16 @@ python -m saturn.train --text train.txt --eval-text validation.txt --architectur
 python -m saturn.model_benchmark --checkpoint window-14/memory_attention-seed19.pt --input-text validation.txt --teacher-forced --compact-values --lengths 1000000
 ```
 
+### Diagnosing continuous delta loss
+
+We rescored the same one-million-byte prefix with the three four-tap delta checkpoints, zeroing only the recurrent matrices at fixed boundaries. Convolution history crossed each boundary. Median loss went from 2.65574 bits/byte with uninterrupted matrices to 2.60663 with 4,096-byte resets and 2.58661 with 256-byte resets. Every seed improved with both reset intervals. This ablation measures sensitivity to accumulated state on byte prediction.
+
+### Last-logit prefill
+
+When generation needs only the last logit in a chunk, the final layer now applies its feed-forward network at that position after completing the mixer and state update. In a paired CPU run over the same validation prefix to one million total tokens, delta prefill rose from 170,949 to 197,996 bytes/s. The 14-slot window rose from 203,656 to 243,380 bytes/s. Repeated 131,072-token runs showed the same direction. The tests check the last logits and subsequent chunks against the all-logit path.
+
 ## Next experiment
 
-Measure whether the continuous delta loss comes from stale recurrent state by varying how long the delta matrix is carried. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
+Compare gradual delta decay with the reset ablation on held-out bytes, then measure its effect on long synthetic recall. [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
 
 Heimdall2's Bifrost results motivate testing exact distant recall separately. The fixed bank probes also give Mercury a concrete memory access pattern to simulate, including contention and write visibility. The current numbers come from CPU code. [Heimdall2](https://github.com/ValeroisAI/Heimdall2) · [Mercury banked SRAM](https://github.com/ValeroisAI/Mercury/blob/main/docs/verification/shared-sram-rtl.md)

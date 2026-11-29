@@ -155,8 +155,8 @@ class KVCacheTests(unittest.TestCase):
 
     @torch.inference_mode()
     def test_last_logit_option_preserves_cache_and_generation(self):
-        for architecture in ("attention", "memory_attention"):
-            model = CausalLM(self.config, architecture).eval()
+        for architecture, window in (("attention", None), ("memory_attention", None), ("memory_attention", 14)):
+            model = CausalLM(replace(self.config, attention_window=window), architecture).eval()
             full, last = model.start_cache(97), model.start_cache(97)
             expected = model.stream_cached(self.tokens[:, :-1], full)
             actual = model.stream_cached(self.tokens[:, :-1], last, last_only=True)

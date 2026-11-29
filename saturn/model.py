@@ -401,9 +401,11 @@ class Block(nn.Module):
             nn.Linear(4 * config.width, config.width),
         )
 
-    def forward(self, x: Tensor, state: LayerState | None) -> tuple[Tensor, LayerState | None]:
+    def forward(
+        self, x: Tensor, state: LayerState | None, *, last_only: bool = False,
+    ) -> tuple[Tensor, LayerState | None]:
         mixed, next_state = self.mixer(self.mix_norm(x), state)
-        return self._residual(x, mixed), next_state
+        return self._residual(x, mixed, last_only=last_only), next_state
 
     def forward_with_snapshots(
         self, x: Tensor, positions: tuple[int, ...],
@@ -411,11 +413,15 @@ class Block(nn.Module):
         mixed, snapshots = self.mixer.forward_with_snapshots(self.mix_norm(x), positions)
         return self._residual(x, mixed), snapshots
 
-    def forward_cached(self, x: Tensor, cache: LayerKV, position: int) -> tuple[Tensor, Tensor | None]:
+    def forward_cached(
+        self, x: Tensor, cache: LayerKV, position: int, *, last_only: bool = False,
+    ) -> tuple[Tensor, Tensor | None]:
         mixed, history = self.mixer.forward_cached(self.mix_norm(x), cache, position)
-        return self._residual(x, mixed), history
+        return self._residual(x, mixed, last_only=last_only), history
 
-    def _residual(self, x: Tensor, mixed: Tensor) -> Tensor:
+    def _residual(self, x: Tensor, mixed: Tensor, *, last_only: bool = False) -> Tensor:
+        if last_only and x.size(1) > 1:
+            x, mixed = x[:, -1:], mixed[:, -1:]
         x = x + mixed
         return x + self.ff(self.ff_norm(x))
 
@@ -495,8 +501,10 @@ class CausalLM(nn.Module):
             # Stage replacement tails so a failed append leaves the previous windows intact.
             layers = tuple(replace(layer) for layer in layers)
         histories = []
-        for block, layer in zip(self.blocks, layers):
-            x, history = block.forward_cached(x, layer, cache.position)
+        for index, (block, layer) in enumerate(zip(self.blocks, layers)):
+            x, history = block.forward_cached(
+                x, layer, cache.position, last_only=last_only and index + 1 == len(self.blocks),
+            )
             histories.append(history)
         logits = self._logits(x, last_only)
         # Commit the local histories and cursor only after all layers succeed.
@@ -530,7 +538,7 @@ class CausalLM(nn.Module):
         layers = []
         for index, block in enumerate(self.blocks):
             previous = state.layers[index] if state is not None else None
-            x, next_layer = block(x, previous)
+            x, next_layer = block(x, previous, last_only=last_only and index + 1 == len(self.blocks))
             if next_layer is not None:
                 layers.append(next_layer)
         return self._logits(x, last_only), StreamState(end, tuple(layers))
