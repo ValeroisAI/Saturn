@@ -80,10 +80,10 @@ def delta_decay_powers(rates: Tensor, half_life: HalfLife, decay_on_write: bool,
         elapsed = torch.arange(1, rates.size(-1) + 1, device=rates.device, dtype=rates.dtype)
     if not isinstance(half_life, tuple):
         return torch.exp2(-elapsed / half_life).unsqueeze(-1)
-    bands = torch.exp2(-elapsed.unsqueeze(-1) / rates.new_tensor(half_life))
+    fast_half_life, slow_half_life = half_life
     fast_width = value_width // 2
-    fast = bands[..., :1].expand(*bands.shape[:-1], fast_width)
-    slow = bands[..., 1:].expand(*bands.shape[:-1], value_width - fast_width)
+    fast = torch.exp2(-elapsed / fast_half_life).unsqueeze(-1).expand(*elapsed.shape, fast_width)
+    slow = torch.exp2(-elapsed / slow_half_life).unsqueeze(-1).expand(*elapsed.shape, value_width - fast_width)
     return torch.cat((fast, slow), dim=-1).expand(*rates.shape, value_width)
 
 
