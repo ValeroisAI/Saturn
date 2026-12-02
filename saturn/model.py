@@ -8,7 +8,9 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import MAX_CONTEXT
-from .associative import decay_powers, delta_read_grouped, delta_read_packed, delta_scan, delta_scan_with_snapshots
+from .associative import (
+    delta_decay_powers, delta_read_grouped, delta_read_packed, delta_scan, delta_scan_with_snapshots,
+)
 from .kv_cache import AttentionCache, LayerKV, window_attention
 
 
@@ -30,6 +32,7 @@ class ModelConfig:
     attention_window: int | None = None
     delta_half_life: float | None = None
     delta_decay: str = "tokens"
+    delta_slow_half_life: float | None = None
 
     def __post_init__(self):
         if min(self.vocab_size, self.width, self.layers, self.heads) < 1:
@@ -56,6 +59,12 @@ class ModelConfig:
             not math.isfinite(self.delta_half_life) or self.delta_half_life < 1
         ):
             raise ValueError("delta_half_life must be finite and at least one")
+        if self.delta_slow_half_life is not None:
+            if (self.delta_half_life is None or not math.isfinite(self.delta_slow_half_life)
+                    or self.delta_slow_half_life <= self.delta_half_life):
+                raise ValueError("delta_slow_half_life requires a finite half-life greater than delta_half_life")
+            if self.value_width < 2:
+                raise ValueError("two delta half-lives require at least two value columns")
         if self.delta_decay not in ("tokens", "writes"):
             raise ValueError("delta_decay must be tokens or writes")
         if self.delta_decay == "writes" and self.delta_half_life is None:
@@ -207,7 +216,8 @@ class TokenMemoryMixer(nn.Module):
         super().__init__()
         self.attention = attention
         self.attention_window = config.attention_window
-        self.delta_half_life = config.delta_half_life
+        fast, slow = config.delta_half_life, config.delta_slow_half_life
+        self.delta_half_life = (fast, slow) if fast is not None and slow is not None else fast
         self.decay_on_write = config.delta_decay == "writes"
         self.chunk = config.scan_chunk
         self.sparse_gate = config.write_gate == "sparse" and not attention
@@ -355,8 +365,8 @@ class TokenMemoryMixer(nn.Module):
                 reads = queries @ memory
                 if idle_retains_state:
                     return reads, memory
-                powers = decay_powers(keys.size(1), keys, self.delta_half_life)
-                return reads * powers[:, None], memory * powers[-1]
+                powers = delta_decay_powers(rates, self.delta_half_life, False, values.size(-1))
+                return reads * powers, memory * powers[:, -1, None]
             if idle_retains_state and rates.size(0) == 1 and rates.size(1) >= self.chunk:
                 positions = rates[0].nonzero().flatten()
                 active, steps = positions.numel(), rates.size(1)

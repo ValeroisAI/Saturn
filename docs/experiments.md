@@ -540,6 +540,14 @@ The follow-up compares 256-byte windows (batch eight) with 1,024-byte windows (b
 
 All five recipes carried 9,728 bytes of state during scoring. At this budget, the longer training windows increased training time per byte and gave higher loss than the 256-byte recipe trained with a 64-write half-life. Training the 1,024-byte model with a 64-write half-life raised continuous loss at each of the three seeds relative to its 256-byte counterpart. [Reproduction commands](reproduction.md#wikitext-2)
 
+### Two half-lives in one delta matrix
+
+`--delta-half-life 64 --delta-slow-half-life 1024 --delta-decay writes` applies 64-write retention to the first half of the value columns and 1,024-write retention to the remaining columns. With an odd value width, the slow group gets the extra column. The value projection and output projection can learn how to use both groups. Both share the same addresses and write gate. Parameter count and persistent state size are identical to the scalar delta model with the same dimensions.
+
+At each step, Saturn first applies the corresponding retention factor to each column of the incoming state, then uses the same delta correction at the current key. In a block, dividing each payload column by its cumulative retention makes the correction depend on the same triangular system for every column. The scan multiplies each read and carried column by its cumulative retention. The fastest half-life bounds this normalization. Per-column scaling adds a temporary retention tensor during the scan. With a write-based clock, both groups retain their state exactly through a zero-write gap.
+
+This combines the delta correction with multiple retention timescales on the shared-address value axis. RetNet uses multiple decay rates across its retention heads, and Gated DeltaNet combines a forgetting gate with the delta rule. [RetNet](https://arxiv.org/abs/2307.08621) · [Gated DeltaNet](https://arxiv.org/abs/2412.06464)
+
 ## Related work
 
 [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)

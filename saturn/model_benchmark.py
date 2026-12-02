@@ -157,7 +157,8 @@ def main() -> None:
     parser.add_argument("--write-gate", choices=("sigmoid", "sparse"))
     parser.add_argument("--write-gate-combine", choices=("sum", "product"))
     parser.add_argument("--attention-window", type=int)
-    parser.add_argument("--delta-half-life", type=float, help="Override the delta matrix half-life for evaluation")
+    parser.add_argument("--delta-half-life", type=float, help="Set the half-life of the delta matrix or its fast columns")
+    parser.add_argument("--delta-slow-half-life", type=float, help="Set the longer half-life of the remaining columns")
     parser.add_argument("--delta-decay", choices=("tokens", "writes"), help="Override which positions cause delta decay")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
@@ -181,10 +182,12 @@ def main() -> None:
                 parser.error("write-gate-combine does not match the checkpoint")
             if args.attention_window is not None and args.attention_window != model.config.attention_window:
                 parser.error("attention-window does not match the checkpoint")
-            half_life = model.config.delta_half_life if args.delta_half_life is None else args.delta_half_life
-            decay = model.config.delta_decay if args.delta_decay is None else args.delta_decay
-            if (half_life, decay) != (model.config.delta_half_life, model.config.delta_decay):
-                config = replace(model.config, delta_half_life=half_life, delta_decay=decay)
+            overrides = {
+                name: getattr(args, name) for name in ("delta_half_life", "delta_slow_half_life", "delta_decay")
+                if getattr(args, name) is not None
+            }
+            config = replace(model.config, **overrides)
+            if config != model.config:
                 adapted = CausalLM(config, model.architecture).to(args.device, dtype=model.embedding.weight.dtype)
                 adapted.load_state_dict(model.state_dict())
                 model = adapted.eval()
@@ -201,6 +204,7 @@ def main() -> None:
                 address_width=args.address_width, value_width=args.value_width, write_gate=gate,
                 write_gate_combine=combine, attention_window=args.attention_window,
                 delta_half_life=args.delta_half_life, delta_decay=args.delta_decay or "tokens",
+                delta_slow_half_life=args.delta_slow_half_life,
             )
             model = CausalLM(config, architecture).to(args.device).eval()
     except (OSError, ValueError, TypeError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
@@ -209,6 +213,7 @@ def main() -> None:
     args.write_gate_combine = model.config.write_gate_combine
     args.attention_window = model.config.attention_window
     args.delta_half_life = model.config.delta_half_life
+    args.delta_slow_half_life = model.config.delta_slow_half_life
     args.delta_decay = model.config.delta_decay
     cached = model.architecture in ("attention", "memory_attention")
     if args.compact_values and model.architecture != "memory_attention":

@@ -5,6 +5,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 _MAX_DECAY_BLOCK = 32
+HalfLife = float | tuple[float, float]
 
 
 def delta_write(state: Tensor, keys: Tensor, values: Tensor, rates: Tensor) -> Tensor:
@@ -39,7 +40,7 @@ def delta_read_write(
 
 def delta_scan(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
-    *, half_life: float | None = None, decay_on_write: bool = False,
+    *, half_life: HalfLife | None = None, decay_on_write: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Project block-local interactions in parallel, then carry state in order."""
     steps = keys.size(1)
@@ -48,13 +49,16 @@ def delta_scan(
     if steps <= chunk:
         if half_life is not None:
             if steps == 1:
-                retention = 2 ** (-1 / half_life)
-                if decay_on_write:
-                    retention = torch.where(rates[:, :, None] > 0, rates.new_tensor(retention), 1.0)
+                if isinstance(half_life, tuple):
+                    retention = delta_decay_powers(rates, half_life, decay_on_write, values.size(-1))
+                else:
+                    retention = 2 ** (-1 / half_life)
+                    if decay_on_write:
+                        retention = torch.where(rates[:, :, None] > 0, rates.new_tensor(retention), 1.0)
                 return delta_read_write(state * retention, keys, values, queries, rates)
-            powers = _block_decay(rates, half_life, decay_on_write)
-            reads, final = delta_read_write(state, keys, values / powers.unsqueeze(-1), queries, rates)
-            return reads * powers.unsqueeze(-1), final * powers[:, -1, None, None]
+            powers = delta_decay_powers(rates, half_life, decay_on_write, values.size(-1))
+            reads, final = delta_read_write(state, keys, values / powers, queries, rates)
+            return reads * powers, final * powers[:, -1, None]
         return delta_read_write(state, keys, values, queries, rates)
     reads, state, _ = _delta_scan_blocks(state, keys, values, queries, rates, chunk, (), half_life, decay_on_write)
     return reads, state
@@ -66,16 +70,26 @@ def decay_powers(steps: int, reference: Tensor, half_life: float) -> Tensor:
     return torch.exp2(-positions / half_life)
 
 
-def _block_decay(rates: Tensor, half_life: float, decay_on_write: bool) -> Tensor:
+def delta_decay_powers(rates: Tensor, half_life: HalfLife, decay_on_write: bool, value_width: int) -> Tensor:
+    """Return cumulative retention with a broadcastable or per-value final dimension."""
     if decay_on_write:
         elapsed = rates.gt(0).cumsum(dim=-1).to(rates.dtype)
-        return torch.exp2(-elapsed / half_life)
-    return decay_powers(rates.size(-1), rates, half_life).expand_as(rates)
+    elif not isinstance(half_life, tuple):
+        return decay_powers(rates.size(-1), rates, half_life).expand_as(rates).unsqueeze(-1)
+    else:
+        elapsed = torch.arange(1, rates.size(-1) + 1, device=rates.device, dtype=rates.dtype)
+    if not isinstance(half_life, tuple):
+        return torch.exp2(-elapsed / half_life).unsqueeze(-1)
+    bands = torch.exp2(-elapsed.unsqueeze(-1) / rates.new_tensor(half_life))
+    fast_width = value_width // 2
+    fast = bands[..., :1].expand(*bands.shape[:-1], fast_width)
+    slow = bands[..., 1:].expand(*bands.shape[:-1], value_width - fast_width)
+    return torch.cat((fast, slow), dim=-1).expand(*rates.shape, value_width)
 
 
 def delta_scan_with_snapshots(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
-    positions: tuple[int, ...], *, half_life: float | None = None, decay_on_write: bool = False,
+    positions: tuple[int, ...], *, half_life: HalfLife | None = None, decay_on_write: bool = False,
 ) -> tuple[Tensor, tuple[Tensor, ...]]:
     """Return causal reads and states after the requested token counts."""
     steps = keys.size(1)
@@ -93,18 +107,19 @@ def delta_scan_with_snapshots(
 
 def _delta_scan_blocks(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, chunk: int,
-    positions: tuple[int, ...], half_life: float | None, decay_on_write: bool,
+    positions: tuple[int, ...], half_life: HalfLife | None, decay_on_write: bool,
 ) -> tuple[Tensor, Tensor, tuple[Tensor, ...]]:
     steps = keys.size(1)
-    if half_life is not None and steps / half_life <= _MAX_DECAY_BLOCK:
+    shortest_half_life = min(half_life) if isinstance(half_life, tuple) else half_life
+    if shortest_half_life is not None and steps / shortest_half_life <= _MAX_DECAY_BLOCK:
         # Use one unit of normalization for the whole span when its inverse is bounded.
-        powers = _block_decay(rates, half_life, decay_on_write)
+        powers = delta_decay_powers(rates, half_life, decay_on_write, values.size(-1))
         reads, final, snapshots = _delta_scan_blocks(
-            state, keys, values / powers.unsqueeze(-1), queries, rates, chunk, positions, None, False,
+            state, keys, values / powers, queries, rates, chunk, positions, None, False,
         )
-        scaled = tuple(snapshot * powers[:, position - 1, None, None]
+        scaled = tuple(snapshot * powers[:, position - 1, None]
                        for position, snapshot in zip(positions, snapshots))
-        return reads * powers.unsqueeze(-1), final * powers[:, -1, None, None], scaled
+        return reads * powers, final * powers[:, -1, None], scaled
 
     padding = (-steps) % chunk
     if padding:
@@ -113,10 +128,11 @@ def _delta_scan_blocks(
     keys, values, queries, rates = (
         tensor.unflatten(1, (-1, chunk)) for tensor in (keys, values, queries, rates)
     )
-    powers = _block_decay(rates, half_life, decay_on_write) if half_life is not None else None
-    if powers is not None:
-        # Dividing local state and payloads by the cumulative decay reuses the delta solve.
-        values = values / powers.unsqueeze(-1)
+    powers = None
+    if half_life is not None:
+        # Column scaling commutes with the address update, so all values share one solve.
+        powers = delta_decay_powers(rates, half_life, decay_on_write, values.size(-1))
+        values = values / powers
     features = torch.cat((keys, queries), dim=-2)
     transposed = keys.transpose(-1, -2)
     gram, influence = (features @ transposed).split(chunk, dim=-2)
@@ -142,7 +158,7 @@ def _delta_scan_blocks(
         end = start + chunk
         if powers is not None:
             block_powers = powers[:, block]
-            state = state * block_powers[:, min(end, steps) - start - 1, None, None]
+            state = state * block_powers[:, min(end, steps) - start - 1, None]
         while position is not None and position <= end:
             width = position - start
             # The triangular solve makes these corrections independent of later writes.
@@ -150,18 +166,18 @@ def _delta_scan_blocks(
             if width < chunk:
                 snapshot = torch.baddbmm(incoming, key_t[:, :, :width], corrections[:, :width])
                 if powers is not None:
-                    snapshot = snapshot * block_powers[:, width - 1, None, None]
+                    snapshot = snapshot * block_powers[:, width - 1, None]
             snapshots.append(snapshot)
             position = next(pending, None)
     output = torch.cat(reads, dim=1)
     if powers is not None:
-        output = (output.unflatten(1, (-1, chunk)) * powers.unsqueeze(-1)).flatten(1, 2)
+        output = (output.unflatten(1, (-1, chunk)) * powers).flatten(1, 2)
     return output[:, :steps], state, tuple(snapshots)
 
 
 def delta_read_packed(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor, positions: Tensor,
-    *, write_half_life: float | None = None,
+    *, write_half_life: HalfLife | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Skip known-zero writes while preserving their original causal positions."""
     if write_half_life is not None and positions.numel() > _MAX_DECAY_BLOCK:
@@ -171,8 +187,8 @@ def delta_read_packed(
     keys = keys.index_select(1, positions)
     values = values.index_select(1, positions)
     if write_half_life is not None:
-        retention = _block_decay(rates, write_half_life, decay_on_write=True)
-        values = values / retention.index_select(1, positions).unsqueeze(-1)
+        retention = delta_decay_powers(rates, write_half_life, True, values.size(-1))
+        values = values / retention.index_select(1, positions)
     rates = rates.index_select(1, positions)
     corrections = _delta_corrections(state, keys, values, rates)
     transposed = keys.transpose(-1, -2)
@@ -181,14 +197,14 @@ def delta_read_packed(
     reads = queries @ state + influence @ corrections
     state = state + transposed @ corrections
     if write_half_life is not None:
-        reads = reads * retention.unsqueeze(-1)
-        state = state * retention[:, -1, None, None]
+        reads = reads * retention
+        state = state * retention[:, -1, None]
     return reads, state
 
 
 def delta_read_grouped(
     state: Tensor, keys: Tensor, values: Tensor, queries: Tensor, rates: Tensor,
-    positions: Tensor, chunk: int, *, write_half_life: float | None = None,
+    positions: Tensor, chunk: int, *, write_half_life: HalfLife | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Apply bounded groups of active writes while reading every original token."""
     if positions.numel() <= chunk:

@@ -6,7 +6,7 @@ import torch
 from torch.nn import functional as F
 
 from saturn.associative import delta_read_write
-from saturn.model import MAX_CONTEXT, CausalLM, ModelConfig, _scan
+from saturn.model import MAX_CONTEXT, CausalLM, LayerState, ModelConfig, StreamState, _scan
 from saturn.model_benchmark import score_text
 from saturn.train import (
     evaluate_stream, forward_with_memory_drift, gap_write_rate, make_batch,
@@ -183,6 +183,106 @@ class ModelTests(unittest.TestCase):
             _, aged = model.stream(tokens[:, 52:64], updated)
             torch.testing.assert_close(aged.layers[0].memory, original * retention)
             self.assertEqual(aged.tensor_bytes, updated.tensor_bytes)
+
+    def test_slow_half_life_is_optional_and_stricter_than_the_fast_clock(self):
+        config = ModelConfig(54, width=16, heads=2, value_width=5, delta_half_life=4,
+                             delta_slow_half_life=9)
+        self.assertEqual(config.delta_half_life, 4)
+        self.assertEqual(config.delta_slow_half_life, 9)
+        self.assertIsNone(ModelConfig(54).delta_slow_half_life)
+        for decay in ("tokens", "writes"):
+            built = ModelConfig(54, width=16, heads=2, value_width=2, delta_half_life=1,
+                                delta_slow_half_life=1.5, delta_decay=decay)
+            self.assertGreater(built.delta_slow_half_life, built.delta_half_life)
+        rejected = (
+            dict(delta_slow_half_life=9),
+            dict(delta_half_life=4, delta_slow_half_life=4),
+            dict(delta_half_life=8, delta_slow_half_life=4),
+            dict(delta_half_life=4, delta_slow_half_life=float("inf")),
+            dict(delta_half_life=4, delta_slow_half_life=float("nan")),
+        )
+        for kwargs in rejected:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, "greater than delta_half_life"):
+                    ModelConfig(54, width=16, heads=2, **kwargs)
+        with self.assertRaisesRegex(ValueError, "at least two value columns"):
+            ModelConfig(54, width=16, heads=2, value_width=1, delta_half_life=4, delta_slow_half_life=9)
+        for architecture in ("reflex", "attention", "memory_attention"):
+            with self.subTest(architecture=architecture):
+                with self.assertRaisesRegex(ValueError, "delta architecture"):
+                    CausalLM(ModelConfig(54, width=16, heads=2, delta_half_life=4,
+                                         delta_slow_half_life=9), architecture)
+
+    @torch.inference_mode()
+    def test_dual_half_life_splits_value_columns_and_streams_unevenly(self):
+        tokens = self.tokens[:1]
+        fast, slow = 4.0, 16.0
+        for decay in ("tokens", "writes"):
+            for value_width in (2, 5):
+                with self.subTest(decay=decay, value_width=value_width):
+                    common = dict(
+                        vocab_size=54, width=16, layers=1, heads=2, max_context=65,
+                        address_width=8, value_width=value_width, scan_chunk=4,
+                        write_gate="sparse", write_gate_bias=-1.0,
+                        delta_half_life=fast, delta_decay=decay,
+                    )
+                    torch.manual_seed(19)
+                    model = CausalLM(ModelConfig(**common, delta_slow_half_life=slow), "delta").eval()
+                    torch.manual_seed(19)
+                    scalar = CausalLM(ModelConfig(**common), "delta").eval()
+                    dual_shapes = [(name, tuple(tensor.shape)) for name, tensor in model.state_dict().items()]
+                    scalar_shapes = [(name, tuple(tensor.shape)) for name, tensor in scalar.state_dict().items()]
+                    self.assertEqual(dual_shapes, scalar_shapes)
+
+                    one = tokens[:, :1]
+                    torch.testing.assert_close(model.stream(one)[0], model(one))
+                    pieces, state = [], None
+                    for part in tokens.split((1, 1, 6, 1, 15, 3, 1, 37), dim=1):
+                        logits, state = model.stream(part, state)
+                        pieces.append(logits)
+                    torch.testing.assert_close(torch.cat(pieces, dim=1), model(tokens), rtol=1e-5, atol=1e-6)
+                    _, scalar_state = scalar.stream(tokens)
+                    memory = state.layers[0].memory
+                    self.assertEqual(memory.shape, (1, 8, value_width))
+                    self.assertEqual(memory.shape, scalar_state.layers[0].memory.shape)
+                    self.assertEqual(state.tensor_bytes, scalar_state.tensor_bytes)
+
+                    _, probe = model.stream(tokens[:, :17])
+                    mixer = model.blocks[0].mixer
+                    mixer.write_token.bias.fill_(-20)
+                    original = probe.layers[0].memory.clone()
+                    fast_width = value_width // 2
+                    self.assertGreater(original[..., :fast_width].abs().sum().item(), 0)
+                    self.assertGreater(original[..., fast_width:].abs().sum().item(), 0)
+                    for steps in (1, 12):
+                        _, aged = model.stream(tokens[:, :steps], probe)
+                        kept = aged.layers[0].memory
+                        if decay == "tokens":
+                            fast_keep = torch.exp2(-original.new_tensor(steps / fast))
+                            slow_keep = torch.exp2(-original.new_tensor(steps / slow))
+                            torch.testing.assert_close(kept[..., :fast_width], original[..., :fast_width] * fast_keep)
+                            torch.testing.assert_close(kept[..., fast_width:], original[..., fast_width:] * slow_keep)
+                        else:
+                            torch.testing.assert_close(kept, original)
+
+                    column = torch.arange(1, 9, dtype=original.dtype).view(1, 8, 1)
+                    filled = column.expand(1, 8, value_width).contiguous()
+                    mixer.value.weight.zero_()
+                    mixer.write_token.weight.zero_()
+                    mixer.write_context.weight.zero_()
+                    mixer.write_token.bias.fill_(20)
+                    for steps in (1, 9):
+                        held = StreamState(probe.position, (LayerState(filled.clone(), probe.layers[0].local),))
+                        _, written = model.stream(tokens[:, :steps], held)
+                        updated = written.layers[0].memory
+                        scale = torch.exp2(-updated.new_tensor(steps * (1 / fast - 1 / slow)))
+                        slow_columns = updated[..., fast_width:]
+                        fast_columns = updated[..., :fast_width]
+                        self.assertGreater(slow_columns.abs().sum().item(), 0)
+                        reference = slow_columns[..., :1] * scale
+                        torch.testing.assert_close(slow_columns, slow_columns[..., :1].expand_as(slow_columns))
+                        torch.testing.assert_close(fast_columns, reference.expand_as(fast_columns))
+
     @torch.inference_mode()
     def test_recurrent_last_logit_matches_full_prefill(self):
         for architecture in ("reflex", "delta"):

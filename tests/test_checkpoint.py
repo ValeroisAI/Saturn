@@ -50,9 +50,22 @@ class CheckpointTests(unittest.TestCase):
                 ModelConfig(48, width=16, layers=2, heads=2, max_context=64,
                             local_mixer="gated", delta_half_life=32, delta_decay="writes"),
             ),
+            (
+                "delta",
+                ModelConfig(48, width=16, layers=2, heads=2, max_context=64,
+                            address_width=8, value_width=5, scan_chunk=8,
+                            delta_half_life=4, delta_slow_half_life=16, delta_decay="tokens"),
+            ),
+            (
+                "delta",
+                ModelConfig(48, width=16, layers=2, heads=2, max_context=64,
+                            address_width=8, value_width=4, write_gate="sparse",
+                            delta_half_life=6, delta_slow_half_life=24, delta_decay="writes"),
+            ),
         ]
         for architecture, config in configs:
-            with self.subTest(architecture=architecture):
+            with self.subTest(architecture=architecture, decay=config.delta_decay,
+                              slow=config.delta_slow_half_life):
                 model = CausalLM(config, architecture).train()
                 buf = io.BytesIO()
                 save_checkpoint(model, buf)

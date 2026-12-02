@@ -68,6 +68,18 @@ python -m saturn.model_benchmark --checkpoint artifacts/window-14/memory_attenti
 
 For the longer-window comparison, change the delta training commands to `--length 1024 --batch-size 2`, keep `--eval-batch-size 8`, and choose new checkpoint directories. The third 1,024-byte variant trains with `--delta-half-life 1024 --delta-decay writes`.
 
+## Two delta half-lives
+
+Repeat the learned-recall and WikiText-2 delta training commands above with each of the following settings, using a separate checkpoint directory for each workload and setting. For the text runs, use the 256-byte training window and use only the decay flags in the chosen row. Keep the same dimensions, thread counts, and seeds across all three settings.
+
+| Setting | Training flags |
+| --- | --- |
+| Fast | `--delta-half-life 64 --delta-decay writes` |
+| Slow | `--delta-half-life 1024 --delta-decay writes` |
+| Two half-lives | `--delta-half-life 64 --delta-slow-half-life 1024 --delta-decay writes` |
+
+Run the same recall sweep on each set of recall checkpoints. For WikiText-2, score the first million next-byte predictions with `--teacher-forced --lengths 1000000 --chunk 512` on each trained checkpoint and use its saved decay settings. Compare recall counts, median bits per byte, and persistent state bytes across settings.
+
 ## Streaming generation
 
 Use a byte checkpoint and time generation after prefill. `--last-logit-only` reduces the amount of work done during prefill. The `--lengths` budget includes both the prompt and the generated tokens.
