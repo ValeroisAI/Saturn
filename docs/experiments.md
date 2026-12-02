@@ -548,6 +548,18 @@ At each step, Saturn first applies the corresponding retention factor to each co
 
 This combines the delta correction with multiple retention timescales on the shared-address value axis. RetNet uses multiple decay rates across its retention heads, and Gated DeltaNet combines a forgetting gate with the delta rule. [RetNet](https://arxiv.org/abs/2307.08621) · [Gated DeltaNet](https://arxiv.org/abs/2412.06464)
 
+The comparison uses separately trained models for each workload and decay setting, with matched seeds 7, 19, and 42. All half-lives count active writes. The synthetic models trained on 921,600 tokens per seed. Each seed was evaluated on the same two one-million-token episodes with 64 bindings, 256 rewrites, and dense unmarked distractors, for 144 predictions per setting. The byte models trained on 1,024,000 bytes per seed in 256-byte windows. Their continuous score is the median over seeds on the first million next-byte predictions of the pinned WikiText-2 validation split. [Reproduction commands](reproduction.md#two-delta-half-lives)
+
+| Half-life in active writes | One-million-token recall | WikiText-2 bits/byte |
+| --- | ---: | ---: |
+| 64 | 124/144 | 2.58111 |
+| 1,024 | 141/144 | 2.59955 |
+| 64 and 1,024 | 136/144 | 2.60233 |
+
+All runs used PyTorch 2.15.0 with FP32 on CPU. Each recall model had 48,705 parameters and carried 4,864 bytes of state. Each byte model had 96,514 parameters and carried 9,728 bytes. Matrix drift across the synthetic gap was zero for every setting.
+
+The two-half-life model recovered 12 more queries than the 64-write model. The 1,024-write model had the highest recall and also scored 0.00277 bits/byte lower than the two-half-life model. The 64-write model had the lowest byte loss in this comparison.
+
 ## Related work
 
 [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Zoology](https://arxiv.org/abs/2312.04927)
