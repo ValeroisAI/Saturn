@@ -1,77 +1,87 @@
 # Saturn
 
-Saturn is a PyTorch research prototype for **bounded-memory sequence modeling**. It compares fixed-size recurrent memory with full and sliding-window attention, using two workloads: retrieving key/value bindings from a stream and predicting the next byte of real text.
+Saturn is a PyTorch research project for **bounded-memory sequence modeling**. It measures how much a decoder can remember when the state it carries has a fixed size, even as a stream grows to a million tokens.
 
-[Quick start](#quick-start) · [Results](#results) · [Reproduce the benchmarks](docs/reproduction.md) · [Experiment notes](docs/experiments.md)
+[Quick start](#quick-start) · [Measure a decoder](#train-and-score-a-decoder) · [Results](#results) · [Architecture](#architecture) · [Reproduce the experiments](docs/reproduction.md)
 
 ## Quick start
 
-Use Python 3.10+ and PyTorch 2.2+. Run from the repository root, ideally in a virtual environment.
+Use Python 3.10+ and run these commands from the repository root in a virtual environment. The requirements install PyTorch. The example runs on CPU.
 
 ```sh
 python -m pip install -r requirements.txt
-python -m unittest discover -s tests -q
 python -m saturn.benchmark --lengths 4096 --seeds 7 --repeats 3
 ```
 
-The benchmark emits JSON. Compare `reflex.state_bytes` with `attention.state_bytes` for the two packed memory footprints. In `quality`, the `reuse` workload shows what happens when the same keys recur, and `expanding` shows how old bindings disappear as new keys compete for slots.
+The benchmark compares a symbolic key/value table with full attention. Each `results` row names its `workload`. The `reuse` workload revisits the same keys, and `expanding` adds distinct keys that compete for slots. Compare `reflex.state_bytes` and `attention.state_bytes` for memory use, and check `quality` for correct results by query group.
 
-To exercise training, checkpoint loading, and continuous byte prediction locally, use this README as a small input file. The trainer holds out its final 10%.
+### Train and score a decoder
+
+Train a small byte model on this README and score the first 512 next-byte predictions on the separate reproduction guide. The decoder uses two half-lives, 64 and 1,024 active writes, in one recurrent matrix.
 
 ```sh
-python -m saturn.train --text README.md --architectures delta --write-gate sparse --device cpu --seeds 7 --steps 12 --length 64 --batch-size 2 --eval-lengths 64 --eval-batches 2 --checkpoint-dir artifacts/quickstart
-python -m saturn.model_benchmark --checkpoint artifacts/quickstart/delta-seed7.pt --input-text README.md --teacher-forced --lengths 512
+python -m saturn.train --text README.md --eval-text docs/reproduction.md --architectures delta --device cpu --write-gate sparse --delta-half-life 64 --delta-slow-half-life 1024 --delta-decay writes --seeds 7 --steps 12 --length 64 --batch-size 2 --eval-lengths 64 --eval-batches 2 --checkpoint-dir artifacts/readme-dual
+python -m saturn.model_benchmark --checkpoint artifacts/readme-dual/delta-seed7.pt --input-text docs/reproduction.md --teacher-forced --lengths 512 --chunk 128
 ```
 
-The second command checks the scoring path on the first 512 bytes of the file. Use a separate validation file for a held-out continuous score. The benchmark reports `bits_per_byte`, scoring throughput, and the state carried between chunks.
+Look for `bits_per_byte` and `persistent_state_tensor_bytes` in the scoring report. The model carries its state across all four chunks. This small run checks training, checkpoint loading, and streaming evaluation. Use a fresh checkpoint directory for each training run. For a corpus-scale comparison, use the pinned WikiText-2 splits. [Corpus setup and full training commands](docs/reproduction.md#wikitext-2)
 
 ## Results
 
-### Synthetic recall over one million tokens
+### Two half-lives at a fixed memory budget
 
-The learned delta decoder answered **142/144** held-out queries with **64 bindings, 256 rewrites**, and random unmarked key/value pairs filling the gap. It carried **4,864 bytes** of persistent state, and its memory matrix stayed unchanged through the gap. Across nine additional paired streams, delta with an inference half-life of **1,024 active writes** answered **212/216**, compared with **211/216** for the same checkpoints without decay. These streams use a synthetic grammar with explicit write and query markers.
+The comparison trains separate models for synthetic recall and WikiText-2, using seeds 7, 19, and 42 for each setting. Recall counts come from six **one-million-token** streams with 64 bindings, 256 rewrites, and dense unmarked distractors. Text scores are medians over the first **one million next-byte predictions** in the official validation split. Lower bits per byte is better.
 
-The symbolic table is a separate experiment. A four-bank, 1,024-slot table used **24 KiB** of packed state and retained **192/192** sampled hot bindings at one million writes with 64 reused keys. In a distinct-key-heavy stream, it retained **168/192** hot probes and **0/192** oldest probes, with zero false hits.
-
-### WikiText-2 byte prediction
-
-Median loss on the first **1,000,000 next-byte predictions** in the official validation split, across three seeds. These two-layer text models used the same width and training budget of 1,024,000 bytes per seed. Lower bits per byte is better.
-
-| Model and evaluation setting | Bits/byte | Persistent state |
+| Half-life in active writes | Synthetic recall | WikiText-2 bits/byte |
 | --- | ---: | ---: |
-| Sparse delta, no decay | 2.6557 | 9,728 B |
-| Shared-feature attention, 14-token window with compact values | 2.6006 | 9,960 B |
-| Sparse delta, 1,024-write half-life applied at evaluation | 2.5965 | 9,728 B |
-| Sparse delta, 64-write half-life used during training and evaluation | 2.5811 | 9,728 B |
+| 64 | 124/144 | **2.58111** |
+| 1,024 | **141/144** | 2.59955 |
+| 64 and 1,024 | 136/144 | 2.60233 |
 
-The shorter half-life improved byte prediction in these runs, while a separate synthetic model trained with that setting scored **124/144** in the dense recall test. Applying decay only on positive writes preserves the matrix through an idle gap. Earlier bindings can still be weakened by later writes. The learned local mixer produced a small gain on sampled text windows and effectively tied static mixing on the continuous stream.
+The split model recovered 12 more queries than the 64-write setting. The 1,024-write setting outperformed the split model on both tasks in this comparison. All three carried **4,864 B** in the recall runs and **9,728 B** in the text runs. [Experimental setup](docs/experiments.md#two-half-lives-in-one-delta-matrix) · [Reproduction commands](docs/reproduction.md#two-delta-half-lives)
 
-At the same training budget, increasing the training window from 256 to 1,024 bytes slowed training from roughly 105–110K to 71–72K bytes/s. The best continuous loss among the 1,024-byte recipes was **2.6556 bits/byte**, versus **2.5811** for the 256-byte recipe with a 64-write half-life. [Training-window results](docs/experiments.md#longer-training-windows-with-write-based-decay)
+### Other reference points
 
-### CPU streaming
+- **Symbolic capacity.** A 24 KiB table retained 192/192 sampled hot bindings after one million writes with 64 reused keys. With mostly new keys, it retained 168/192 hot probes and 0/192 oldest probes. [Symbolic capacity results](docs/experiments.md#one-million-token-context)
+- **Comparable text state.** A 14-token shared-feature attention window scored 2.6006 bits/byte with 9,960 B of state. Sparse Delta without decay scored 2.6557 with 9,728 B. [Window comparison](docs/experiments.md#fixed-window-attention-at-a-comparable-state-budget)
+- **CPU streaming.** On the same three text checkpoints, a scan optimization raised median last-logit prefill from 175.6K to 189.0K bytes/s and lowered median decode latency from 472 to 447 µs on a Ryzen 7 7800X3D with one thread. [CPU streaming results](docs/experiments.md#reducing-the-cost-of-decay)
 
-With the 1,024-write half-life, an optimization of the delta scan raised median last-logit prefill throughput from **175.6K to 189.0K bytes/s** and reduced median greedy decode latency from **472 to 447 microseconds** on the same three text checkpoints. The continuous score agreed to eight decimal places before and after the optimization. These are batch-one, single-thread FP32 results on a Ryzen 7 7800X3D. State figures exclude model weights, prompt storage, and temporary tensors. See the experiment notes for per-workload caveats and ablations.
+State measurements count only the tensors carried between chunks or the symbolic table's packed slots. The results cover a marked synthetic grammar and a byte-level text corpus. Retrieval from natural text remains an open experiment.
 
-## How the models work
+## Architecture
 
-| Component | What it does |
+Delta learns where to write and how strongly to write. At each write, it reads the current value at the chosen address, computes the error, and uses that error to update an address-by-value matrix. The recurrent decoder carries this matrix and a short local token history between chunks.
+
+```mermaid
+flowchart LR
+    A[Learned addresses and write gate] --> F[Fast value columns]
+    A --> S[Slow value columns]
+    V[Value projection] --> F
+    V --> S
+    F --> R[Read and output projection]
+    S --> R
+```
+
+`--delta-slow-half-life` divides the existing matrix along its value axis. The first half of the columns uses `--delta-half-life` and the remaining columns use the longer half-life. Both groups share the same addresses, write gate, and block triangular solve. With `--delta-decay writes`, zero-write spans preserve both groups.
+
+| Model | State carried between chunks |
 | --- | --- |
-| Symbolic reflex table | Hashes an explicit integer key into one candidate slot per bank. Reads check the full tag. A write updates a match, uses an empty candidate, or evicts the least recently written candidate. |
-| `reflex` | Mixes nearby tokens with a causal convolution and carries a learned diagonal recurrent state. |
-| `delta` | Uses learned addresses and a local mixer. Each positive write updates a fixed-size address-by-value matrix by correcting the current value at its address. A sparse gate can produce exact zeros. Optional decay can count tokens or active writes, and `--delta-slow-half-life` gives the second group of value columns a longer half-life. [Two half-lives in one delta matrix](docs/experiments.md#two-half-lives-in-one-delta-matrix) |
-| `attention` / `memory_attention` | Compare standard RoPE attention and attention that shares the delta model's learned memory features. Both support KV caching and a bounded causal window. |
-
-The decoder supports streams up to **1,000,000 tokens**. Recurrent state and sliding-window caches stay bounded as streams grow. Full-attention cache storage grows with the prefix. Long synthetic recall and long byte prediction measure different abilities. The experiments cover a controlled grammar and a small byte-level corpus, so broader language-model quality and retrieval from natural text remain open.
+| `reflex` | A learned diagonal recurrent state and short convolution history |
+| `delta` | An address-by-value matrix and short convolution history |
+| `attention` | A RoPE key/value cache, bounded when a causal window is configured |
+| `memory_attention` | A key/value cache built from the same learned memory features as Delta, with optional windowing and compact cached values |
 
 ## Commands and source
 
-| Command | Purpose |
+| Command | Use it to |
 | --- | --- |
-| `python -m saturn.benchmark --help` | Symbolic lookup versus full-attention retrieval on a fixed prefix |
-| `python -m saturn.stream_benchmark --help` | Symbolic capacity and evictions over long streams |
-| `python -m saturn.recall_benchmark --help` | Train associative memory with explicit read and write events |
+| `python -m saturn.benchmark --help` | Compare symbolic lookup and attention on a fixed prefix |
+| `python -m saturn.stream_benchmark --help` | Measure symbolic capacity and evictions over long streams |
+| `python -m saturn.recall_benchmark --help` | Train associative memory on explicit read and write events |
 | `python -m saturn.train --help` | Train byte-level or synthetic token models and save checkpoints |
-| `python -m saturn.eval_recall --help` | Evaluate trained recall checkpoints on matched episodes |
-| `python -m saturn.model_benchmark --help` | Measure streaming prefill, generation, state size, and continuous byte loss |
+| `python -m saturn.eval_recall --help` | Evaluate checkpoints on matched recall episodes |
+| `python -m saturn.model_benchmark --help` | Measure prefill, generation, state size, and continuous byte loss |
 
-The decoder lives in [`saturn/model.py`](saturn/model.py), the delta scan in [`saturn/associative.py`](saturn/associative.py), and the symbolic table in [`saturn/memory.py`](saturn/memory.py). Checkpoints are generated locally with `--checkpoint-dir`. See [Apache License 2.0](LICENSE).
+Run the test suite with `python -m unittest discover -s tests -q`.
+
+The core implementation is in [`saturn/model.py`](saturn/model.py), the blockwise scan in [`saturn/associative.py`](saturn/associative.py), and the symbolic table in [`saturn/memory.py`](saturn/memory.py). Full [experiment notes](docs/experiments.md) and [reproduction commands](docs/reproduction.md) are available in `docs/`. [Apache License 2.0](LICENSE)
