@@ -15,7 +15,9 @@ class AssociativeTests(unittest.TestCase):
         rng = torch.Generator().manual_seed(19)
         chunk = 8
         cases = ((1, 1.0, False), (7, 32.0, False), (19, 1.0, False), (27, 256.0, False), (37, 1.0, False),
-                 (1, 7.0, True), (19, 1.0, True), (27, 32.0, True), (37, 1.0, True))
+                 (1, 7.0, True), (19, 1.0, True), (27, 32.0, True), (37, 1.0, True),
+                 (1, (1.0, 64.0), True), (7, (1.0, 64.0), False), (27, (1.0, 64.0), True),
+                 (37, (1.0, 64.0), False), (37, (1.0, 64.0), True))
         for steps, half_life, decay_on_write in cases:
             with self.subTest(steps=steps, half_life=half_life, decay_on_write=decay_on_write):
                 def draw(*shape):
@@ -28,12 +30,16 @@ class AssociativeTests(unittest.TestCase):
                 for tensor in inputs:
                     tensor.requires_grad_()
                 state, keys, values, queries, rates = inputs
+                # The odd-width test matrix gives one column to the fast band and two to the slow band.
+                if isinstance(half_life, tuple):
+                    fast, slow = half_life
+                    retention = rates.new_tensor([2 ** (-1 / fast), 2 ** (-1 / slow), 2 ** (-1 / slow)])
+                else:
+                    retention = rates.new_tensor(2 ** (-1 / half_life))
                 reads, states = [], []
                 for i in range(steps):
                     key = keys[:, i:i + 1]
-                    decay = 2 ** (-1 / half_life)
-                    if decay_on_write:
-                        decay = torch.where(rates[:, i, None, None] > 0, rates.new_tensor(decay), 1)
+                    decay = torch.where(rates[:, i, None, None] > 0, retention, 1) if decay_on_write else retention
                     state = state * decay
                     change = rates[:, i, None, None] * (values[:, i:i + 1] - key @ state)
                     state = state + key.transpose(-1, -2) @ change
@@ -66,7 +72,7 @@ class AssociativeTests(unittest.TestCase):
         positions = torch.tensor([4, 5, 6, 7, 19, 120, 121, 122, 253, 254, 256])
         rates = torch.zeros(1, 257)
         rates[:, positions] = torch.rand(1, len(positions), generator=rng)
-        for half_life in (None, 4.0):
+        for half_life in (None, 4.0, (1.0, 64.0)):
             expected, final = delta_scan(state, keys, values, queries, rates, chunk=8,
                                          half_life=half_life, decay_on_write=half_life is not None)
             for chunk in (1, 3, 8, 16):

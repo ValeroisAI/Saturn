@@ -407,7 +407,8 @@ def main() -> None:
     parser.add_argument("--local-width", type=int, default=4)
     parser.add_argument("--local-mixer", choices=("static", "gated"), default="static")
     parser.add_argument("--attention-window", type=int, help="Keep this many causal tokens in each attention layer")
-    parser.add_argument("--delta-half-life", type=float, help="Half-life of the carried delta matrix")
+    parser.add_argument("--delta-half-life", type=float, help="Half-life of the delta matrix or its fast columns")
+    parser.add_argument("--delta-slow-half-life", type=float, help="Use this longer half-life for the remaining columns")
     parser.add_argument("--delta-decay", choices=("tokens", "writes"), default="tokens",
                         help="Count all tokens or only tokens with an active write gate for delta decay")
     parser.add_argument("--address-width", type=int, default=64)
@@ -576,6 +577,7 @@ def main() -> None:
             write_gate_bias=args.write_gate_bias, write_gate_combine=args.write_gate_combine,
             local_mixer=args.local_mixer, attention_window=args.attention_window,
             delta_half_life=args.delta_half_life, delta_decay=args.delta_decay,
+            delta_slow_half_life=args.delta_slow_half_life,
         )
     except ValueError as error:
         parser.error(str(error))
